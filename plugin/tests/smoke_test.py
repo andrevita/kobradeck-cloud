@@ -76,8 +76,8 @@ def main():
     print("permissions:", json.dumps(orca_stub.permissions, indent=2))
     assert len(orca_stub.registered) == 3, "expected 3 capabilities"
     assert isinstance(orca_stub.permissions[0].get("network_socket"), list)
-    assert "('', 0)" in orca_stub.permissions[0]["network_socket"], \
-        "paho's local bind must be requested up front"
+    assert "('', 0)" not in orca_stub.permissions[0]["network_socket"], \
+        "the empty bind can never match a saved grant (prompt on every start)"
     fs_read = orca_stub.permissions[0].get("fs_read", [])
     for root in module.WATCH_ROOTS:
         assert root in fs_read, "watch-folder root must be granted: %s" % root
@@ -97,7 +97,7 @@ def main():
     assert all(entry.startswith("https://") for entry in network_http), network_http
     assert len(set(network_http)) == len(network_http), network_http
     assert orca_stub.permissions[0]["network_socket"] == [
-        "('', 0)", "('mqtt-universe.anycubic.com', 8883)",
+        "('mqtt-universe.anycubic.com', 8883)",
         "('127.0.0.1', 5766)"], \
         orca_stub.permissions[0]["network_socket"]
     prompt_lines = len(fs_read) + len(network_http) + len(
@@ -558,15 +558,34 @@ def main():
             on_progress("claim", 95)
         return {"file_id": 9001, "name": name, "size": len(data)}
 
-    def fake_bridge_start(file_id, printer_id=None):
+    def fake_bridge_start(file_id, printer_id=None, ams_info=None):
         bridge_calls.append(("start", file_id))
+        bridge_ams.append(ams_info)
         return True, "Print started."
+
+    bridge_ams = []
+
+    def confirm_held(expect_name):
+        # Maker Vita fork: the bridge holds a print until the ACE mapping is
+        # confirmed on the dashboard. Confirm it the way the page does.
+        pend = module.pending_snapshot()
+        assert pend and pend["name"] == expect_name, pend
+        with module.STATE.lock:
+            module.STATE.printer = dict(module.STATE.printer or {}, id=pend["printer_id"])
+        ok, message = module.confirm_pending(pend["id"], pend["mapping"])
+        assert ok, message
+        assert module.pending_snapshot() is None
 
     saved_upload_bytes = module.upload_gcode_bytes
     saved_start_print = module.start_print
     saved_preflight = module.print_preflight
     module.upload_gcode_bytes = fake_bridge_upload
     module.start_print = fake_bridge_start
+    saved_start_print_on = module.start_print_on
+    module.start_print_on = lambda printer_id, file_id, ams_info=None: fake_bridge_start(
+        file_id, printer_id, ams_info)
+    saved_library_path = module.LIBRARY_PATH
+    module.LIBRARY_PATH = os.path.join(tempfile.mkdtemp(), "library.json")
     module.print_preflight = lambda refresh=False: (True, "")
 
     def bridge_request(url, method="GET", data=None, headers=None):
@@ -649,8 +668,10 @@ def main():
             headers={"X-Api-Key": key, "Content-Type": content_type})
         assert code == 201 and payload.get("done") is True, (code, payload)
         assert bridge_calls == [
-            ("upload", "bridge part.gcode", b"; bridge\nG28\n"),
-            ("start", 9001)], bridge_calls
+            ("upload", "bridge part.gcode", b"; bridge\nG28\n")], bridge_calls
+        confirm_held("bridge part.gcode")
+        assert bridge_calls[-1] == ("start", 9001), bridge_calls
+        assert bridge_ams[-1] is None, bridge_ams  # no colours in this G-code
 
         body, content_type = bridge_multipart("plain.gcode", b"G28\n", False)
         code, payload = bridge_request(
@@ -674,8 +695,9 @@ def main():
             base + "/api/files/local", method="POST", data=body,
             headers={"X-Api-Key": key, "Content-Type": content_type})
         assert code == 201, (code, payload)
-        assert bridge_calls[-2] == (
+        assert bridge_calls[-1] == (
             "upload", "bundle.gcode", b"; from 3mf\nG28\n"), bridge_calls
+        confirm_held("bundle.gcode")
         assert bridge_calls[-1] == ("start", 9001), bridge_calls
 
         body, content_type = bridge_multipart("notes.txt", b"hello", True)
@@ -702,6 +724,8 @@ def main():
         bridge.stop()
         module.upload_gcode_bytes = saved_upload_bytes
         module.start_print = saved_start_print
+        module.start_print_on = saved_start_print_on
+        module.LIBRARY_PATH = saved_library_path
         module.print_preflight = saved_preflight
     deadline = time.time() + 5.0
     while time.time() < deadline and bridge.status()["running"]:
@@ -749,7 +773,8 @@ def main():
     assert 'id="btnStart"' not in ui, "manual Start monitoring button must be gone"
     assert 'id="btnStop"' not in ui, "Stop monitoring button must be gone"
     assert 'id="autoNote"' in ui, "automatic-monitoring note must exist"
-    assert "Monitoring starts automatically" in ui
+    assert "O monitoramento começa sozinho" in ui
+    assert 'id="pendingCard"' in ui and 'id="aceStrip"' in ui, "ACE cards missing"
     print("bridge dashboard card: OK")
 
     # The page must drive printer selection without host dialogs, and without
@@ -1130,13 +1155,11 @@ def main():
         assert "p.total_layers" in page.get_ui()
         print("dashboard layer/remaining wiring: OK")
 
-        # The dashboard is centred: the content column is auto-margined and
-        # every flex row packs its items around the middle.
+        # Maker Vita layout: a centred content column with a two-column grid.
         ui = page.get_ui()
-        assert ".wrap { padding: 18px; max-width: 980px; margin: 0 auto; }" in ui
-        assert "flex-wrap: wrap; justify-content: center;" in ui
-        assert "text-align: center;" in ui
-        print("dashboard centred layout: OK")
+        assert ".wrap { max-width: 1040px; margin: 0 auto;" in ui
+        assert ".grid2 {" in ui
+        print("dashboard layout: OK")
     finally:
         module.STATE.status_payload = saved_status_payload
         module.STATE.print_payload = saved_print_payload

@@ -5,10 +5,10 @@
 # standard library, so nothing compiled is installed or loaded at runtime.
 #
 # [tool.orcaslicer.plugin]
-# name = "Anycubic Cloud"
-# description = "Anycubic Cloud device dashboard for OrcaSlicer: login, live printer status, G-code upload, confirmed print controls and a live webcam panel."
-# author = "Anycubic Cloud Print Contributors"
-# version = "0.9.4"
+# name = "KobraDeck Cloud"
+# description = "Painel das impressoras Anycubic pela nuvem dentro do OrcaSlicer: status ao vivo, câmera, impressão direta com mapa de cores do ACE, banco de impressões, fila e calculadora de custos (beta, não oficial)."
+# author = "Maker Vita (KobraDeck Cloud), baseado no Anycubic Cloud de Quantum Coders"
+# version = "0.15.0"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "0.9.4"
+PLUGIN_VERSION = "0.15.0"
 
 # Local OctoPrint-compatible bridge. OrcaSlicer's Physical Printer "Octo/Klipper"
 # host type uploads to this loopback server, which forwards the file to Anycubic
@@ -1938,6 +1938,8 @@ class PluginState:
         self.watch_dir = DEFAULT_WATCH_DIR
         self.bridge_api_key = ""
         self.upload = None
+        self.pending = None          # uploaded print waiting for the ACE mapping
+        self.last_slice = None       # numbers of the latest Orca slice (cost card)
         self._state_mtime = 0
         self._load()
 
@@ -2180,7 +2182,8 @@ def select_printer(printer: dict):
     keep = {}
     for key in ("id", "key", "machine_type", "name", "model", "device_status",
                 "is_printing", "machine_mac", "version", "parameter",
-                "last_update_time", "reason", "ready_status"):
+                "last_update_time", "reason", "ready_status",
+                "multi_color_box", "max_box_num"):
         if key in printer:
             keep[key] = printer[key]
     with STATE.lock:
@@ -2190,6 +2193,13 @@ def select_printer(printer: dict):
             STATE.project = None
             STATE.project_ts = 0.0
             STATE.project_error = ""
+            # Maker Vita fix: MQTT reports belong to the previous printer. An
+            # idle printer sends no print report, so a stale one would keep
+            # showing the other printer's job on this dashboard.
+            STATE.status_payload = None
+            STATE.print_payload = None
+            STATE.last_message_ts = 0.0
+            STATE.recent_messages = []
     with _projects_lock:
         if old_id != keep.get("id"):
             _projects_ts = 0.0
@@ -2291,6 +2301,32 @@ def refresh_project(force: bool = False):
 # ============================================================================
 # MQTT service
 # ============================================================================
+
+def _skip_wildcard_bind(client):
+    """Connect without binding to ('', 0).
+
+    paho-mqtt always passes ``source_address=(bind_address, bind_port)`` to
+    ``socket.create_connection``, so an unconfigured client binds to
+    ``('', 0)``. That bind does nothing useful, but OrcaSlicer audits it as a
+    network request to an empty host, which no saved grant can ever match:
+    the permission prompt then came back on every start (Maker Vita fix).
+    """
+    import socket as _socket
+    original = getattr(client, "_create_socket_connection", None)
+    if original is None:
+        return
+
+    def create_connection():
+        try:
+            if client._get_proxy() or getattr(client, "_bind_address", "") or getattr(client, "_bind_port", 0):
+                return original()
+            return _socket.create_connection(
+                (client._host, client._port), timeout=client._connect_timeout)
+        except AttributeError:
+            return original()
+
+    client._create_socket_connection = create_connection
+
 
 class MqttService:
     def __init__(self):
@@ -2414,6 +2450,7 @@ class MqttService:
             except AttributeError:  # paho-mqtt 1.x
                 client = mqtt.Client(client_id=client_id, protocol=mqtt.MQTTv311, clean_session=True)
 
+            _skip_wildcard_bind(client)
             client.username_pw_set(username, password)
             client.on_connect = self._on_connect
             client.on_message = self._on_message
@@ -3327,7 +3364,7 @@ def print_preflight(refresh=False):
     return True, ""
 
 
-def _start_print_body(file_id, printer_id):
+def _start_print_body(file_id, printer_id, ams_info=None):
     return {
         "order_id": 1,
         "printer_id": int(printer_id),
@@ -3347,12 +3384,12 @@ def _start_print_body(file_id, printer_id):
             "slice_size": None,
             "template_id": 0,
         },
-        "ams_info": None,
+        "ams_info": ams_info,
         "settings": None,
     }
 
 
-def start_print(file_id, printer_id=None):
+def start_print(file_id, printer_id=None, ams_info=None):
     """Start a cloud file with order 1. Returns ``(ok, message)``.
 
     The printer's current state is re-read first, so a job that started while
@@ -3383,8 +3420,13 @@ def start_print(file_id, printer_id=None):
     if _print_in_progress(printer):
         return False, "A print is already in progress. This plugin will not interrupt it."
 
+    return _send_start_order(file_id, printer, token, ams_info)
+
+
+def _send_start_order(file_id, printer, token, ams_info=None):
+    """POST the start-print order for ``printer`` (no state changes)."""
     name = printer.get("name") or "the printer"
-    body = _start_print_body(file_id, printer.get("id"))
+    body = _start_print_body(file_id, printer.get("id"), ams_info)
     last_message = ""
     for attempt in range(START_PRINT_RETRIES):
         try:
@@ -3400,6 +3442,1047 @@ def start_print(file_id, printer_id=None):
         time.sleep(START_PRINT_RETRY_DELAY)
 
     return False, "The printer rejected the print request: %s" % last_message
+
+
+# ============================================================================
+# ACE colour mapping (Maker Vita fork)
+# ============================================================================
+#
+# The cloud print order carries an optional ``ams_info`` block that tells the
+# printer which ACE slot feeds each filament of the G-code. Without it the
+# firmware falls back to its own default (the plugin used to send ``None``).
+# Here the G-code's filament list (colour, type, grams per tool) is read from
+# the config block OrcaSlicer appends, a slot is suggested for each filament,
+# and the print waits on the dashboard until the user confirms the mapping.
+#
+# Slot data comes from getPrinters/printer-info ``multi_color_box[].slots[]``:
+# ``{index, type, color:[r,g,b], status}``. The order format mirrors the one
+# Anycubic Slicer Next sends: ``{"use_ams": true, "ams_box_mapping": [{
+# "paint_index", "ams_index", "paint_color", "ams_color", "material_type",
+# "filament_used"}]}``.
+
+ACE_TAIL_BYTES = 768 * 1024
+ACE_HEAD_BYTES = 64 * 1024
+PENDING_MAX_AGE = 6 * 3600.0
+EXTERNAL_SLOT = -1
+
+_ACE_CONFIG_KEYS = ("filament_colour", "filament_type", "filament used [g]",
+                    "filament_settings_id", "filament: ")
+
+
+def _hex_to_rgb(value):
+    text = str(value or "").strip().strip('"').lstrip("#")
+    if len(text) >= 6:
+        try:
+            return [int(text[0:2], 16), int(text[2:4], 16), int(text[4:6], 16)]
+        except ValueError:
+            pass
+    return None
+
+
+def _rgb_to_hex(rgb):
+    try:
+        r, g, b = [max(0, min(255, int(c))) for c in rgb[:3]]
+    except Exception:
+        return ""
+    return "#%02X%02X%02X" % (r, g, b)
+
+
+def _split_config_list(value, sep=";"):
+    items = []
+    for part in str(value or "").split(sep):
+        part = part.strip().strip('"').strip()
+        items.append(part)
+    return items
+
+
+def _gcode_config_lines(data):
+    """Yield ``(key, value)`` pairs from the G-code's comment config/header."""
+    if isinstance(data, str):
+        data = data.encode("utf-8", "replace")
+    chunks = [data[:ACE_HEAD_BYTES]]
+    if len(data) > ACE_HEAD_BYTES:
+        chunks.append(data[max(ACE_HEAD_BYTES, len(data) - ACE_TAIL_BYTES):])
+    for chunk in chunks:
+        for raw in chunk.decode("utf-8", "replace").splitlines():
+            line = raw.strip()
+            if not line.startswith(";"):
+                continue
+            body = line[1:].strip()
+            if "=" in body:
+                key, _, value = body.partition("=")
+                yield key.strip(), value.strip()
+            elif body.startswith("filament:"):
+                yield "filament", body.split(":", 1)[1].strip()
+
+
+_TOOL_RE = re.compile(rb"^T(\d+)\s*$", re.MULTILINE)
+
+
+def gcode_filaments(data):
+    """Filaments the G-code actually uses.
+
+    Returns a list of ``{"paint_index", "hex", "rgb", "type", "grams",
+    "name"}`` ordered by tool index. Unused filaments (0 g and never selected)
+    are left out. An empty list means the colours could not be read.
+    """
+    config = {}
+    for key, value in _gcode_config_lines(data):
+        if key in ("filament_colour", "filament_type", "filament used [g]",
+                   "filament_settings_id", "filament"):
+            config.setdefault(key, value)
+
+    colours = _split_config_list(config.get("filament_colour"))
+    types = _split_config_list(config.get("filament_type"))
+    names = _split_config_list(config.get("filament_settings_id"))
+    grams = []
+    for part in _split_config_list(config.get("filament used [g]"), ","):
+        try:
+            grams.append(float(part))
+        except ValueError:
+            grams.append(0.0)
+
+    count = max(len(colours), len(types), len(grams))
+    if count == 0 or (len(colours) == 1 and not colours[0]):
+        return []
+
+    used = set()
+    if isinstance(data, (bytes, bytearray)):
+        for match in _TOOL_RE.finditer(bytes(data)):
+            try:
+                used.add(int(match.group(1)))
+            except ValueError:
+                pass
+    header_ids = config.get("filament")
+    if header_ids:
+        for part in str(header_ids).split(","):
+            part = part.strip()
+            if part.isdigit() and int(part) > 0:
+                used.add(int(part) - 1)
+
+    out = []
+    for index in range(count):
+        g = grams[index] if index < len(grams) else 0.0
+        if count > 1 and g <= 0.0 and index not in used:
+            continue
+        rgb = _hex_to_rgb(colours[index] if index < len(colours) else "") or [128, 128, 128]
+        out.append({
+            "paint_index": index,
+            "hex": _rgb_to_hex(rgb),
+            "rgb": rgb,
+            "type": (types[index] if index < len(types) else "") or "PLA",
+            "grams": round(g, 2),
+            "name": names[index] if index < len(names) else "",
+        })
+    return out
+
+
+def ace_slots(printer=None):
+    """ACE slots of the selected (or given) printer as page-safe dicts."""
+    if printer is None:
+        with STATE.lock:
+            printer = dict(STATE.printer or {})
+    boxes = printer.get("multi_color_box")
+    if isinstance(boxes, dict):
+        boxes = [boxes]
+    if not isinstance(boxes, list):
+        return []
+    out = []
+    for box_pos, box in enumerate(boxes):
+        if not isinstance(box, dict):
+            continue
+        for slot in box.get("slots") or []:
+            if not isinstance(slot, dict):
+                continue
+            try:
+                local = int(slot.get("index"))
+            except (TypeError, ValueError):
+                continue
+            rgb = slot.get("color") if isinstance(slot.get("color"), list) else None
+            valid_rgb = bool(rgb) and all(isinstance(c, (int, float)) and c >= 0 for c in rgb[:3])
+            mat = str(slot.get("type") or "").strip()
+            out.append({
+                "index": box_pos * 4 + local,
+                "label": str(box_pos * 4 + local + 1),
+                "type": mat,
+                "rgb": [int(c) for c in rgb[:3]] if valid_rgb else None,
+                "hex": _rgb_to_hex(rgb) if valid_rgb else "",
+                "loaded": bool(mat) and valid_rgb,
+                "percent": slot.get("consumables_percent"),
+            })
+    out.sort(key=lambda item: item["index"])
+    return out
+
+
+def _material_family(name):
+    text = str(name or "").upper().replace("-", " ").replace("+", " PLUS")
+    for family in ("PETG", "PLA", "ABS", "ASA", "TPU", "PVA", "PA", "PC", "HIPS"):
+        if text.startswith(family):
+            return family
+    return text.split(" ")[0] if text else ""
+
+
+def _colour_distance(a, b):
+    if not a or not b:
+        return 255.0 * 3
+    # Weighted RGB distance: close enough to perceived difference for picking.
+    dr, dg, db = a[0] - b[0], a[1] - b[1], a[2] - b[2]
+    return ((2 * dr * dr) + (4 * dg * dg) + (3 * db * db)) ** 0.5 / 3.0
+
+
+def _slot_score(filament, slot):
+    if not slot.get("loaded"):
+        return None
+    fil_type = str(filament.get("type") or "").upper()
+    slot_type = str(slot.get("type") or "").upper()
+    if fil_type == slot_type:
+        type_penalty = 0.0
+    elif _material_family(fil_type) == _material_family(slot_type):
+        type_penalty = 40.0
+    else:
+        type_penalty = 1000.0
+    return type_penalty + _colour_distance(filament.get("rgb"), slot.get("rgb"))
+
+
+def suggest_mapping(filaments, slots):
+    """Best slot index for each filament (``EXTERNAL_SLOT`` when none fits).
+
+    Material type outweighs colour: a PETG filament never lands on a PLA slot
+    while a PETG slot exists. Each slot is used once when possible.
+    """
+    mapping = []
+    taken = set()
+    for filament in filaments:
+        best, best_score = EXTERNAL_SLOT, None
+        for slot in slots:
+            score = _slot_score(filament, slot)
+            if score is None:
+                continue
+            if slot["index"] in taken:
+                score += 500.0
+            if best_score is None or score < best_score:
+                best, best_score = slot["index"], score
+        mapping.append(best)
+        if best != EXTERNAL_SLOT:
+            taken.add(best)
+    return mapping
+
+
+def mapping_warnings(filaments, slots, mapping):
+    """Human-readable problems with a mapping (Portuguese, for the dashboard)."""
+    by_index = {slot["index"]: slot for slot in slots}
+    warnings = []
+    for filament, slot_index in zip(filaments, mapping):
+        label = "Cor %d" % (filament["paint_index"] + 1)
+        if slot_index == EXTERNAL_SLOT:
+            continue
+        slot = by_index.get(slot_index)
+        if slot is None or not slot.get("loaded"):
+            warnings.append("%s: o slot %s está vazio." % (label, slot_index + 1))
+            continue
+        if _material_family(filament.get("type")) != _material_family(slot.get("type")):
+            warnings.append("%s é %s, mas o slot %s tem %s." % (
+                label, filament.get("type"), slot["label"], slot.get("type")))
+        elif _colour_distance(filament.get("rgb"), slot.get("rgb")) > 60:
+            warnings.append("%s (%s) não tem slot com cor parecida: vai sair na cor do slot %s (%s)." % (
+                label, filament.get("hex"), slot["label"], slot.get("hex")))
+    shared = [s for s in set(m for m in mapping if m != EXTERNAL_SLOT) if mapping.count(s) > 1]
+    for slot_index in sorted(shared):
+        warnings.append("O slot %d foi escolhido para mais de uma cor." % (slot_index + 1))
+    return warnings
+
+
+def build_ams_info(filaments, mapping, slots):
+    """The ``ams_info`` block for the print order, or None for no ACE."""
+    by_index = {slot["index"]: slot for slot in slots}
+    entries = []
+    for filament, slot_index in zip(filaments, mapping):
+        if slot_index is None or int(slot_index) == EXTERNAL_SLOT:
+            continue
+        slot = by_index.get(int(slot_index)) or {}
+        slot_rgb = slot.get("rgb") or filament.get("rgb") or [0, 0, 0]
+        entries.append({
+            "paint_index": int(filament["paint_index"]),
+            "ams_index": int(slot_index),
+            "paint_color": list(filament.get("rgb") or slot_rgb),
+            "ams_color": list(slot_rgb),
+            "material_type": str(slot.get("type") or filament.get("type") or ""),
+            "filament_used": float(filament.get("grams") or 0.0),
+        })
+    if not entries:
+        return None
+    return {"use_ams": True, "ams_box_mapping": entries}
+
+
+# ---- printer lookups that never change the dashboard's selection -------------
+
+def _find_printer(printer_id):
+    wanted = _as_int(printer_id)
+    for printer in get_printers():
+        if _as_int(printer.get("id")) == wanted:
+            return printer
+    return None
+
+
+def _printer_busy(printer, projects=None):
+    """Is ``printer`` running a job? Uses MQTT when it is the selected one."""
+    with STATE.lock:
+        selected = _as_int((STATE.printer or {}).get("id"))
+    if selected is not None and selected == _as_int(printer.get("id")):
+        if _print_in_progress(printer):
+            return True
+    if projects is None:
+        try:
+            projects = get_projects(limit=20)
+        except Exception:
+            projects = []
+    project = find_active_project(projects, printer.get("id"))
+    if not project:
+        return False
+    status = _project_status(project)
+    settings = _project_settings(project)
+    progress = _metric_float(settings.get("progress"))
+    if progress is None:
+        progress = _metric_float(project.get("progress"))
+    if status == 1:
+        return progress is None or progress < 100
+    return status in ACTIVE_PROJECT_STATES and progress is not None and 0 < progress < 100
+
+
+def start_print_on(printer_id, file_id, ams_info=None):
+    """Start ``file_id`` on any printer of the account. Returns ``(ok, message)``."""
+    with STATE.lock:
+        token = STATE.workbench_token
+        logged_in = STATE.is_logged_in()
+    if not logged_in or not token:
+        return False, "Faça login antes de imprimir."
+    try:
+        printer = _find_printer(printer_id)
+    except Exception as exc:
+        return False, "Não consegui consultar a impressora: %s" % exc
+    if printer is None:
+        return False, "Essa impressora não está mais na conta Anycubic."
+    if printer.get("device_status") != 1:
+        return False, "%s está offline na nuvem." % (printer.get("name") or "A impressora")
+    if _printer_busy(printer):
+        return False, "%s ainda está imprimindo." % (printer.get("name") or "A impressora")
+    return _send_start_order(file_id, printer, token, ams_info)
+
+
+# ---- pending print (waits for the colour confirmation) -----------------------
+
+def _slots_for_printer(printer_id, printer=None):
+    with STATE.lock:
+        selected = dict(STATE.printer or {})
+    if printer is None and _as_int(selected.get("id")) == _as_int(printer_id):
+        printer = selected
+    if printer is None:
+        try:
+            printer = _find_printer(printer_id) or {}
+        except Exception:
+            printer = {}
+    return ace_slots(printer), printer
+
+
+def mapping_is_valid(filaments, slots, mapping):
+    """A saved mapping still fits the ACE: same length, loaded slots, same material."""
+    if not filaments or not isinstance(mapping, list) or len(mapping) != len(filaments):
+        return False
+    by_index = {slot["index"]: slot for slot in slots}
+    for filament, slot_index in zip(filaments, mapping):
+        if slot_index == EXTERNAL_SLOT:
+            continue
+        slot = by_index.get(slot_index)
+        if not slot or not slot.get("loaded"):
+            return False
+        if _material_family(filament.get("type")) != _material_family(slot.get("type")):
+            return False
+    return True
+
+
+def create_pending(file_id, name, filaments, printer_id=None, saved_mapping=None,
+                   queue_id=None, item_id=None, seconds=None):
+    """Hold a cloud file until the user confirms the ACE mapping."""
+    with STATE.lock:
+        selected = dict(STATE.printer or {})
+    if printer_id is None:
+        printer_id = selected.get("id")
+    slots, printer = _slots_for_printer(printer_id)
+    filaments = filaments or []
+    if filaments and mapping_is_valid(filaments, slots, saved_mapping):
+        mapping = list(saved_mapping)
+    else:
+        mapping = suggest_mapping(filaments, slots) if filaments else []
+    pending = {
+        "id": uuid.uuid4().hex[:12],
+        "file_id": file_id,
+        "name": name,
+        "printer_id": printer.get("id") or printer_id,
+        "printer_name": printer.get("name") or "",
+        "filaments": filaments,
+        "mapping": mapping,
+        "slots": slots,
+        "queue_id": queue_id,
+        "item_id": item_id,
+        "seconds": seconds,
+        "created": _now(),
+    }
+    with STATE.lock:
+        STATE.pending = pending
+    return pending
+
+
+def queue_pending_print(file_id, name, data):
+    """Hold an uploaded file (and file it in the library)."""
+    item = library_add(file_id, name, data)
+    filaments = item["filaments"] if item else (gcode_filaments(data) if data is not None else [])
+    return create_pending(file_id, name, filaments,
+                          saved_mapping=item.get("mapping") if item else None,
+                          item_id=item.get("id") if item else None,
+                          seconds=item.get("seconds") if item else None)
+
+
+def pending_snapshot():
+    with STATE.lock:
+        pending = dict(STATE.pending) if isinstance(STATE.pending, dict) else None
+        selected = dict(STATE.printer or {})
+    if pending is None:
+        return None
+    if _now() - pending.get("created", 0) > PENDING_MAX_AGE:
+        with STATE.lock:
+            STATE.pending = None
+        return None
+    if _as_int(pending.get("printer_id")) == _as_int(selected.get("id")):
+        live = ace_slots(selected)
+        if live:
+            pending["slots"] = live
+    slots = pending.get("slots") or []
+    pending["warnings"] = mapping_warnings(pending["filaments"], slots, pending["mapping"])
+    pending["same_printer"] = True
+    return pending
+
+
+def cancel_pending():
+    with STATE.lock:
+        had = STATE.pending is not None
+        STATE.pending = None
+    return had
+
+
+def confirm_pending(pending_id, mapping):
+    """Start the held print with the user's mapping. Returns ``(ok, message)``."""
+    with STATE.lock:
+        pending = dict(STATE.pending) if isinstance(STATE.pending, dict) else None
+    if pending is None or pending.get("id") != pending_id:
+        return False, "Esse envio não está mais pendente."
+    filaments = pending.get("filaments") or []
+    clean = []
+    for i in range(len(filaments)):
+        try:
+            clean.append(int(mapping[i]))
+        except (IndexError, TypeError, ValueError):
+            clean.append(EXTERNAL_SLOT)
+    slots, printer = _slots_for_printer(pending.get("printer_id"))
+    ams_info = build_ams_info(filaments, clean, slots) if filaments else None
+    ok, message = start_print_on(pending.get("printer_id"), pending["file_id"], ams_info=ams_info)
+    if ok:
+        with STATE.lock:
+            if isinstance(STATE.pending, dict) and STATE.pending.get("id") == pending_id:
+                STATE.pending = None
+        if filaments:
+            library_remember_mapping(pending.get("item_id"), pending["file_id"], clean)
+        library_mark_printed(pending.get("item_id"), pending["file_id"])
+        if pending.get("queue_id"):
+            queue_consume(pending["queue_id"])
+        used = ", ".join(
+            "cor %d → %s" % (f["paint_index"] + 1,
+                             "externo" if s == EXTERNAL_SLOT else "slot %d" % (s + 1))
+            for f, s in zip(filaments, clean))
+        message = "Impressão iniciada em %s%s." % (
+            pending.get("printer_name") or printer.get("name") or "impressora",
+            (" (" + used + ")") if used else "")
+    return ok, message
+
+
+# ============================================================================
+# Print library ("banco") and queue (Maker Vita fork)
+# ============================================================================
+#
+# Every G-code the plugin uploads stays in the account's Anycubic cloud
+# storage, so the cloud file id is enough to print it again: no re-upload and
+# no slicing. The library keeps that id with what the G-code says about itself
+# (thumbnail, time, grams, colours) and the last confirmed ACE mapping.
+# The queue holds library items for a printer ("auto" = whichever is free) and
+# is released by hand, one job at a time, after the bed has been cleared.
+
+LIBRARY_PATH = os.path.join(PLUGIN_DIR, "library.json")
+QUEUE_PATH = os.path.join(PLUGIN_DIR, "queue.json")
+LIBRARY_MAX = 300
+_lib_lock = threading.RLock()
+_library = None
+_queue = None
+_library_version = 0
+
+_THUMB_RE = re.compile(
+    r"; thumbnail begin (\d+)x(\d+) \d+\s*\n(.*?)\n; thumbnail end", re.DOTALL)
+_TIME_RE = re.compile(r"^;\s*estimated printing time[^=]*=\s*(.+)$", re.MULTILINE)
+
+
+def _parse_duration(text):
+    total = 0
+    found = False
+    for value, unit in re.findall(r"(\d+)\s*([dhms])", str(text or "")):
+        found = True
+        total += int(value) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[unit]
+    return total if found else None
+
+
+def gcode_meta(data):
+    """Thumbnail (data URI), estimated seconds and filaments of a G-code."""
+    if isinstance(data, str):
+        data = data.encode("utf-8", "replace")
+    data = data or b""
+    head = data[:ACE_HEAD_BYTES * 4].decode("utf-8", "replace")
+    tail = data[max(0, len(data) - ACE_TAIL_BYTES):].decode("utf-8", "replace")
+    thumb = ""
+    best = 0
+    for match in _THUMB_RE.finditer(head):
+        width, height = int(match.group(1)), int(match.group(2))
+        if width * height <= best:
+            continue
+        b64 = "".join(line.lstrip("; ").strip() for line in match.group(3).splitlines())
+        if b64:
+            best = width * height
+            thumb = "data:image/png;base64," + b64
+    seconds = None
+    match = _TIME_RE.search(tail) or _TIME_RE.search(head)
+    if match:
+        seconds = _parse_duration(match.group(1))
+    filaments = gcode_filaments(data)
+    return {
+        "thumb": thumb,
+        "seconds": seconds,
+        "filaments": filaments,
+        "grams": round(sum(f.get("grams") or 0 for f in filaments), 2),
+    }
+
+
+def _read_json(path, default):
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            value = json.load(fh)
+        return value if isinstance(value, type(default)) else default
+    except Exception:
+        return default
+
+
+def _write_json(path, value):
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(value, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
+
+def _lib_load():
+    global _library, _queue
+    with _lib_lock:
+        if _library is None:
+            _library = _read_json(LIBRARY_PATH, [])
+        if _queue is None:
+            _queue = _read_json(QUEUE_PATH, [])
+
+
+def _lib_changed():
+    global _library_version
+    _library_version += 1
+    _write_json(LIBRARY_PATH, _library)
+
+
+def _queue_changed():
+    _write_json(QUEUE_PATH, _queue)
+
+
+def _clean_name(name):
+    return re.sub(r"\.gcode$", "", str(name or ""), flags=re.IGNORECASE)
+
+
+def library_add(file_id, name, data):
+    """File an uploaded G-code in the library; returns the item."""
+    _lib_load()
+    try:
+        meta = gcode_meta(data) if data is not None else {"thumb": "", "seconds": None,
+                                                          "filaments": [], "grams": 0}
+    except Exception:
+        meta = {"thumb": "", "seconds": None, "filaments": [], "grams": 0}
+    size = len(data) if data is not None else 0
+    with _lib_lock:
+        item = None
+        for existing in _library:
+            if existing.get("name") == _clean_name(name) and existing.get("size") == size:
+                item = existing
+                break
+        if item is None:
+            item = {"id": uuid.uuid4().hex[:10], "name": _clean_name(name), "size": size,
+                    "category": "", "prints": 0, "mapping": None, "created": _now()}
+            _library.insert(0, item)
+        else:
+            _library.remove(item)
+            _library.insert(0, item)
+        item.update({
+            "file_id": file_id,
+            "uploaded": _now(),
+            "thumb": meta["thumb"] or item.get("thumb") or "",
+            "seconds": meta["seconds"],
+            "filaments": meta["filaments"],
+            "grams": meta["grams"],
+            "objects": _safe_objects(data, meta["grams"], meta["seconds"]) if data is not None else [],
+        })
+        del _library[LIBRARY_MAX:]
+        _lib_changed()
+        return dict(item)
+
+
+def library_items(with_thumbs=True):
+    _lib_load()
+    with _lib_lock:
+        items = [dict(item) for item in _library]
+    if not with_thumbs:
+        for item in items:
+            item.pop("thumb", None)
+    return items
+
+
+def library_get(item_id):
+    _lib_load()
+    with _lib_lock:
+        for item in _library:
+            if item.get("id") == item_id:
+                return dict(item)
+    return None
+
+
+def library_update(item_id, name=None, category=None):
+    _lib_load()
+    with _lib_lock:
+        for item in _library:
+            if item.get("id") == item_id:
+                if name is not None and str(name).strip():
+                    item["name"] = str(name).strip()[:120]
+                if category is not None:
+                    item["category"] = str(category).strip()[:40]
+                _lib_changed()
+                return True
+    return False
+
+
+def library_delete(item_id):
+    """Forget an item locally (the cloud copy is left alone)."""
+    _lib_load()
+    with _lib_lock:
+        before = len(_library)
+        _library[:] = [item for item in _library if item.get("id") != item_id]
+        if len(_library) != before:
+            _queue[:] = [job for job in _queue if job.get("item_id") != item_id]
+            _queue_changed()
+            _lib_changed()
+            return True
+    return False
+
+
+def _library_find(item_id=None, file_id=None):
+    for item in _library:
+        if (item_id and item.get("id") == item_id) or (file_id and item.get("file_id") == file_id):
+            return item
+    return None
+
+
+def library_remember_mapping(item_id, file_id, mapping):
+    _lib_load()
+    with _lib_lock:
+        item = _library_find(item_id, file_id)
+        if item is not None:
+            item["mapping"] = list(mapping)
+            _lib_changed()
+
+
+def library_mark_printed(item_id, file_id):
+    _lib_load()
+    with _lib_lock:
+        item = _library_find(item_id, file_id)
+        if item is not None:
+            item["prints"] = int(item.get("prints") or 0) + 1
+            item["last_printed"] = _now()
+            _lib_changed()
+
+
+def library_version():
+    _lib_load()
+    return _library_version
+
+
+def library_print(item_id, printer_id=None):
+    """Hold a library item for ``printer_id`` behind the colour confirmation."""
+    item = library_get(item_id)
+    if item is None:
+        return False, "Essa peça não está mais no banco."
+    create_pending(item["file_id"], item["name"], item.get("filaments") or [],
+                   printer_id=printer_id, saved_mapping=item.get("mapping"),
+                   item_id=item["id"], seconds=item.get("seconds"))
+    return True, "Confira as cores e clique em Imprimir."
+
+
+# ---- cost settings (calculadora de custos) -----------------------------------
+#
+# custo bruto = (filamento + energia + depreciação) × (1 + falha%)
+# preço sugerido = custo bruto × markup
+# Defaults follow Maker Vita's own sheet: R$ 100/kg, 10 % de falha, markup 3×.
+
+COSTS_PATH = os.path.join(PLUGIN_DIR, "costs.json")
+COST_DEFAULTS = {
+    "currency": "R$",
+    "price_per_kg": 100.0,      # filamento, R$/kg
+    "failure_pct": 10.0,        # % somado ao custo para cobrir falhas
+    "markup": 3.0,              # preço = custo bruto × markup
+    "power_w": 0.0,             # potência média da impressora (W); 0 = sem energia
+    "kwh_price": 0.0,           # tarifa R$/kWh
+    "deprec_per_hour": 0.0,     # depreciação + manutenção, R$/h
+}
+_costs = None
+
+
+def cost_settings():
+    global _costs
+    with _lib_lock:
+        if _costs is None:
+            saved = _read_json(COSTS_PATH, {})
+            _costs = dict(COST_DEFAULTS)
+            for key, value in saved.items():
+                if key in COST_DEFAULTS:
+                    _costs[key] = value
+        return dict(_costs)
+
+
+def cost_update(values):
+    """Merge numeric settings (ignores unknown keys and bad numbers)."""
+    global _costs
+    current = cost_settings()
+    for key, value in (values or {}).items():
+        if key not in COST_DEFAULTS:
+            continue
+        if key == "currency":
+            current[key] = str(value or "R$")[:4]
+            continue
+        try:
+            number = float(str(value).replace(",", "."))
+        except (TypeError, ValueError):
+            continue
+        if number < 0 or number != number:
+            continue
+        current[key] = round(number, 4)
+    with _lib_lock:
+        _costs = current
+        _write_json(COSTS_PATH, current)
+    return dict(current)
+
+
+def cost_of(grams, seconds, settings=None):
+    """Cost breakdown for one print (all values rounded to cents)."""
+    s = settings or cost_settings()
+    grams = float(grams or 0.0)
+    hours = float(seconds or 0.0) / 3600.0
+    material = grams / 1000.0 * float(s["price_per_kg"])
+    energy = hours * float(s["power_w"]) / 1000.0 * float(s["kwh_price"])
+    deprec = hours * float(s["deprec_per_hour"])
+    base = material + energy + deprec
+    failure = base * float(s["failure_pct"]) / 100.0
+    gross = base + failure
+    price = gross * float(s["markup"])
+    r = lambda v: round(v + 1e-9, 2)
+    return {"material": r(material), "energy": r(energy), "deprec": r(deprec),
+            "failure": r(failure), "gross": r(gross), "price": r(price)}
+
+
+# ---- last slice (cost as soon as Orca finishes slicing) ----------------------
+
+def _orca_slice_dir():
+    """Orca's temp folder for sliced G-code (``<tmp>/orcaslicer_<uid>``)."""
+    import tempfile
+    try:
+        uid = os.getuid()
+    except AttributeError:      # Windows has no uid; Orca uses the plain name there
+        return os.path.join(tempfile.gettempdir(), "orcaslicer")
+    return os.path.join(tempfile.gettempdir(), "orcaslicer_%d" % uid)
+
+
+_PLATE_RE = re.compile(r"\.(\d+)\.gcode$", re.IGNORECASE)
+
+
+_OBJ_START = b"; printing object "
+_OBJ_STOP = b"; stop printing object"
+_OBJ_SUFFIX_RE = re.compile(r"\s+id:\d+\s+copy\s+\d+\s*$")
+_E_RE = re.compile(rb"\sE(-?[0-9.]+)")
+
+
+def gcode_objects(data, total_grams, total_seconds):
+    """Split a plate's filament and time among its objects.
+
+    Every extrusion between Orca's ``; printing object`` / ``; stop printing
+    object`` markers counts for that object; what lies outside (purge, prime
+    tower, skirt) is shared in proportion. Identical objects are grouped:
+    ``[{"name", "count", "grams", "seconds", "share"}]`` per single piece.
+    """
+    if isinstance(data, str):
+        data = data.encode("utf-8", "replace")
+    per_instance = {}
+    order = []
+    current = None
+    relative = True
+    last_e = 0.0
+    for line in data.split(b"\n"):
+        if not line:
+            continue
+        first = line[:1]
+        if first == b";":
+            if line.startswith(_OBJ_START):
+                current = line[len(_OBJ_START):].strip().decode("utf-8", "replace")
+                if current not in per_instance:
+                    per_instance[current] = 0.0
+                    order.append(current)
+            elif line.startswith(_OBJ_STOP):
+                current = None
+            continue
+        if first == b"G":
+            head = line[:3]
+            if head in (b"G1 ", b"G0 ", b"G2 ", b"G3 ") and b"E" in line:
+                match = _E_RE.search(line)
+                if not match:
+                    continue
+                try:
+                    value = float(match.group(1))
+                except ValueError:
+                    continue
+                amount = value if relative else value - last_e
+                if not relative:
+                    last_e = value
+                # Only real extrusion moves (with X/Y) count: retracts and
+                # de-retracts cancel out and belong to no object.
+                if amount > 0 and current is not None and (b" X" in line or b" Y" in line):
+                    per_instance[current] += amount
+            elif line.startswith(b"G92") and b"E" in line:
+                match = _E_RE.search(line)
+                if match:
+                    try:
+                        last_e = float(match.group(1))
+                    except ValueError:
+                        pass
+        elif first == b"M":
+            if line.startswith(b"M83"):
+                relative = True
+            elif line.startswith(b"M82"):
+                relative = False
+    total = sum(per_instance.values())
+    if total <= 0:
+        return []
+    groups = {}
+    for instance in order:
+        base = _OBJ_SUFFIX_RE.sub("", instance) or instance
+        group = groups.setdefault(base, {"name": base, "count": 0, "mm": 0.0})
+        group["count"] += 1
+        group["mm"] += per_instance[instance]
+    out = []
+    for group in groups.values():
+        share = group["mm"] / total / group["count"]
+        out.append({
+            "name": re.sub(r"\.(stl|3mf|obj|step|stp)$", "", group["name"], flags=re.IGNORECASE),
+            "count": group["count"],
+            "share": round(share, 6),
+            "grams": round(float(total_grams or 0) * share, 2),
+            "seconds": round(float(total_seconds) * share) if total_seconds else None,
+        })
+    out.sort(key=lambda g: (-g["count"], g["name"]))
+    return out
+
+
+def _safe_objects(data, grams, seconds):
+    try:
+        return gcode_objects(data, grams, seconds)
+    except Exception:
+        return []
+
+
+def record_slice(path, model_name=""):
+    """Read a freshly sliced G-code and keep its cost-relevant numbers."""
+    with open(path, "rb") as fh:
+        data = fh.read()
+    meta = gcode_meta(data)
+    match = _PLATE_RE.search(os.path.basename(path or ""))
+    plate = int(match.group(1)) if match else None
+    with STATE.lock:
+        previous = STATE.last_slice if isinstance(STATE.last_slice, dict) else {}
+    if meta["seconds"] is None and previous.get("path") == path:
+        # Orca fires twice: the raw export first, then the processed file with
+        # the time estimate. Keep the estimate from whichever has it.
+        meta["seconds"] = previous.get("seconds")
+    entry = {
+        "path": path,
+        "name": _clean_name(model_name) or _clean_name(os.path.basename(path)),
+        "plate": plate,
+        "grams": meta["grams"],
+        "seconds": meta["seconds"],
+        "filaments": meta["filaments"],
+        "thumb": meta["thumb"],
+        "objects": _safe_objects(data, meta["grams"], meta["seconds"]),
+        "ts": _now(),
+        "slicing": False,
+    }
+    with STATE.lock:
+        STATE.last_slice = entry
+    return entry
+
+
+def _last_slice_status():
+    with STATE.lock:
+        entry = dict(STATE.last_slice) if isinstance(STATE.last_slice, dict) else None
+    return entry
+
+
+# ---- queue -------------------------------------------------------------------
+
+def queue_items():
+    _lib_load()
+    with _lib_lock:
+        out = []
+        for job in _queue:
+            item = _library_find(job.get("item_id")) or {}
+            out.append({
+                "id": job.get("id"),
+                "item_id": job.get("item_id"),
+                "name": item.get("name") or "(peça removida)",
+                "seconds": item.get("seconds"),
+                "grams": item.get("grams"),
+                "target": job.get("target") or "auto",
+                "copies": int(job.get("copies") or 1),
+                "colors": [f.get("hex") for f in item.get("filaments") or []],
+            })
+        return out
+
+
+def queue_add(item_id, target="auto", copies=1):
+    if library_get(item_id) is None:
+        return False, "Essa peça não está mais no banco."
+    try:
+        copies = max(1, min(99, int(copies)))
+    except (TypeError, ValueError):
+        copies = 1
+    with _lib_lock:
+        _queue.append({"id": uuid.uuid4().hex[:10], "item_id": item_id,
+                       "target": target if target not in (None, "") else "auto",
+                       "copies": copies, "created": _now()})
+        _queue_changed()
+    return True, "Adicionado à fila."
+
+
+def queue_remove(job_id):
+    _lib_load()
+    with _lib_lock:
+        before = len(_queue)
+        _queue[:] = [job for job in _queue if job.get("id") != job_id]
+        if len(_queue) != before:
+            _queue_changed()
+            return True
+    return False
+
+
+def queue_move(job_id, delta):
+    _lib_load()
+    with _lib_lock:
+        for index, job in enumerate(_queue):
+            if job.get("id") == job_id:
+                new = max(0, min(len(_queue) - 1, index + int(delta)))
+                if new != index:
+                    _queue.insert(new, _queue.pop(index))
+                    _queue_changed()
+                return True
+    return False
+
+
+def queue_set(job_id, target=None, copies=None):
+    _lib_load()
+    with _lib_lock:
+        for job in _queue:
+            if job.get("id") == job_id:
+                if target is not None:
+                    job["target"] = target or "auto"
+                if copies is not None:
+                    try:
+                        job["copies"] = max(1, min(99, int(copies)))
+                    except (TypeError, ValueError):
+                        pass
+                _queue_changed()
+                return True
+    return False
+
+
+def queue_consume(job_id):
+    """One copy of ``job_id`` was started: decrement or drop it."""
+    _lib_load()
+    with _lib_lock:
+        for job in list(_queue):
+            if job.get("id") == job_id:
+                job["copies"] = int(job.get("copies") or 1) - 1
+                if job["copies"] <= 0:
+                    _queue.remove(job)
+                _queue_changed()
+                return
+
+
+def queue_next_for(printer_id):
+    _lib_load()
+    wanted = str(printer_id)
+    with _lib_lock:
+        for job in _queue:
+            target = str(job.get("target") or "auto")
+            if target == "auto" or target == wanted:
+                return dict(job)
+    return None
+
+
+def queue_release(printer_id):
+    """Start the next queued job on ``printer_id``.
+
+    With a saved mapping that still fits the printer's ACE the job starts
+    right away (the click on "Liberar" is the confirmation that the bed is
+    clear). Otherwise the colour card opens for that printer first.
+    """
+    job = queue_next_for(printer_id)
+    if job is None:
+        return False, "A fila não tem nada para essa impressora."
+    item = library_get(job["item_id"])
+    if item is None:
+        queue_remove(job["id"])
+        return False, "A peça dessa fila saiu do banco; removi da fila."
+    filaments = item.get("filaments") or []
+    slots, printer = _slots_for_printer(printer_id)
+    mapping = item.get("mapping")
+    if filaments and not mapping_is_valid(filaments, slots, mapping):
+        create_pending(item["file_id"], item["name"], filaments, printer_id=printer_id,
+                       saved_mapping=mapping, queue_id=job["id"], item_id=item["id"],
+                       seconds=item.get("seconds"))
+        return True, ("As cores de %s mudaram desde a última vez: confira o mapa "
+                      "e clique em Imprimir." % item["name"])
+    ams_info = build_ams_info(filaments, mapping, slots) if filaments else None
+    ok, message = start_print_on(printer_id, item["file_id"], ams_info=ams_info)
+    if ok:
+        queue_consume(job["id"])
+        library_mark_printed(item["id"], item["file_id"])
+        message = "Fila: %s começou em %s." % (item["name"], printer.get("name") or "impressora")
+    return ok, message
 
 
 # ============================================================================
@@ -3775,22 +4858,16 @@ class _BridgeHandler(BaseHTTPRequestHandler):
                         bridge.last_job = filename
 
             result = upload_gcode_bytes(data, filename, progress)
-            if print_it:
-                STATE.patch_upload(
-                    name=result["name"], phase="start", percent=100,
-                    done=False, ok=None, message="", file_id=result["file_id"])
-                ok, message = start_print(result["file_id"])
-                if not ok:
-                    raise UploadError(
-                        "Uploaded %s (cloud file #%s), but the print did not "
-                        "start: %s" % (
-                            result["name"], result["file_id"], message))
-
-            message = "Uploaded %s to Anycubic Cloud (file #%s)." % (
+            message = "%s guardado no banco (arquivo #%s na nuvem)." % (
                 result["name"], result["file_id"])
+            if not print_it:
+                library_add(result["file_id"], result["name"], data)
+                STATE.set_notice(message)
             if print_it:
-                message = "Uploaded %s and started printing (cloud file #%s)." % (
-                    result["name"], result["file_id"])
+                queue_pending_print(result["file_id"], result["name"], data)
+                message = ("%s enviado. Confira as cores do ACE na aba "
+                           "Anycubic Cloud e clique em Imprimir." % result["name"])
+                STATE.set_notice(message)
             STATE.patch_upload(
                 name=result["name"], phase="done", percent=100, done=True,
                 ok=True, message=message, file_id=result["file_id"])
@@ -4308,6 +5385,12 @@ def build_status():
             "last_report": video_age,
         },
         "upload": upload,
+        "ace": ace_slots(printer),
+        "pending": pending_snapshot(),
+        "queue": queue_items(),
+        "library_version": library_version(),
+        "costs": cost_settings(),
+        "last_slice": _last_slice_status(),
         "bridge": bridge_status(),
         "notice": notice,
         "notice_error": notice_error,
@@ -4778,247 +5861,497 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <style>
-  body { font-family: var(--orca-font, system-ui); margin: 0; color: var(--orca-fg, #222); background: var(--orca-bg, #fff); text-align: center; }
-  .wrap { padding: 18px; max-width: 980px; margin: 0 auto; }
-  .row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; justify-content: center; }
-  .spacer { display: none; }
-  h1 { font-size: 20px; margin: 0; }
-  .muted { color: var(--orca-muted, #777); font-size: 13px; }
-  .badge { padding: 3px 10px; border-radius: 11px; font-size: 12px; font-weight: 600; }
-  .badge.ok { background: rgba(0,150,136,.15); color: #009688; }
-  .badge.off { background: rgba(120,120,120,.15); color: var(--orca-muted, #777); }
-  .badge.err { background: rgba(244,67,54,.15); color: #e53935; }
-  .cards { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 12px; margin-top: 16px; }
-  .card { border: 1px solid var(--orca-border, #e3e3e3); border-radius: 10px; padding: 14px; background: var(--orca-bg, #fff); text-align: center; }
-  .value { font-size: 26px; font-weight: 650; }
-  .label { font-size: 11px; letter-spacing: .05em; text-transform: uppercase; color: var(--orca-muted, #777); margin-top: 4px; }
-  .section { margin-top: 22px; font-size: 13px; font-weight: 650; text-transform: uppercase; letter-spacing: .05em; color: var(--orca-muted, #777); }
-  button { padding: 7px 14px; border-radius: 7px; border: 1px solid var(--orca-border, #d5d5d5); background: var(--orca-bg, #fff); color: var(--orca-fg, #222); cursor: pointer; font-size: 13px; }
-  button.primary { background: var(--orca-accent, #009688); border-color: var(--orca-accent, #009688); color: var(--orca-accent-fg, #fff); }
-  button.danger { border-color: rgba(229,57,53,.6); color: #c62828; }
-  button.danger-solid { background: #e53935; border-color: #e53935; color: #fff; }
-  button.danger-solid:disabled { opacity: .5; }
-  button:disabled { opacity: .5; cursor: default; }
-  input[type=text] { flex: 1 1 320px; max-width: 520px; min-width: 220px; padding: 7px 10px; border-radius: 7px;
-                     border: 1px solid var(--orca-border, #d5d5d5); background: var(--orca-bg, #fff);
-                     color: var(--orca-fg, #222); font-family: ui-monospace, monospace; font-size: 12px; text-align: center; }
-  #watchEditError { margin-top: 6px; color: #c62828; font-size: 12px; display: none; }
-  .bar { height: 10px; border-radius: 5px; background: var(--orca-border, #e8e8e8); overflow: hidden; margin-top: 8px; }
-  .bar > div { height: 100%; width: 0%; background: var(--orca-accent, #009688); transition: width .3s ease; }
-  .file { display: flex; align-items: center; justify-content: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--orca-border, #eee); }
+  :root {
+    --bg:#0E1519; --surface:#151F24; --surface-2:#1B272D; --surface-3:#213038;
+    --ink:#E9EFF1; --ink-2:#9BAAB2; --ink-3:#6C7C84;
+    --line:#243138; --line-2:#2C3A42;
+    --accent:#1FC6B6; --accent-2:#17A99B; --on-accent:#04231F;
+    --heat:#F4A64A; --good:#35C08D; --warn:#E7A63E; --crit:#E85D60; --idle:#77858D;
+    --shadow:0 1px 2px rgba(0,0,0,.4), 0 10px 30px rgba(0,0,0,.28);
+    --r:16px; --r-sm:11px;
+  }
+  @media (prefers-color-scheme: light) {
+    :root {
+      --bg:#F4F6F7; --surface:#FFFFFF; --surface-2:#EFF3F4; --surface-3:#E7ECEE;
+      --ink:#111A1E; --ink-2:#586970; --ink-3:#84949B;
+      --line:#E1E7E9; --line-2:#D3DBDE;
+      --accent:#0FA99B; --accent-2:#0C8A7F; --on-accent:#FFFFFF;
+      --heat:#E0902C; --good:#2FA980; --warn:#E0982F; --crit:#DE4A4E; --idle:#8A97A0;
+      --shadow:0 1px 2px rgba(16,30,35,.06), 0 8px 24px rgba(16,30,35,.07);
+    }
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--orca-font, system-ui), system-ui, sans-serif;
+         font-size: 13px; -webkit-font-smoothing: antialiased; }
+  .mono, code { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-variant-numeric: tabular-nums; }
+  .wrap { max-width: 1040px; margin: 0 auto; padding: 18px 18px 40px; display: flex; flex-direction: column; gap: 16px; }
+  .grid2 { display: grid; grid-template-columns: minmax(0,1.25fr) minmax(0,1fr); gap: 16px; align-items: start; }
+  .col { display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+  @media (max-width: 860px) { .grid2 { grid-template-columns: 1fr; } }
+  .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+  .spacer { flex: 1; }
+  .muted { color: var(--ink-2); font-size: 12px; }
+  .eyebrow { font-size: 11px; text-transform: uppercase; letter-spacing: .12em; color: var(--ink-3); font-weight: 600; margin: 0 0 10px 2px; }
+  .card { background: var(--surface); border: 1px solid var(--line); border-radius: var(--r); box-shadow: var(--shadow); padding: 15px; min-width: 0; }
+  .card.flat { box-shadow: none; }
+  h1 { font-size: 19px; margin: 0; font-weight: 650; letter-spacing: -.01em; }
+
+  /* top bar */
+  .topbar { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+  .logo { width: 38px; height: 38px; border-radius: 11px; display: grid; place-items: center; flex: none;
+          background: linear-gradient(150deg, var(--accent), var(--accent-2)); color: var(--on-accent); font-weight: 750; font-size: 16px; }
+  .who { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+  .pill { display: inline-flex; align-items: center; gap: 7px; font-size: 11.5px; color: var(--ink-2);
+          background: var(--surface); border: 1px solid var(--line); padding: 6px 11px; border-radius: 999px; }
+
+  /* status chips (used by JS as "badge ok|off|err") */
+  .badge { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; font-weight: 650; padding: 4px 10px; border-radius: 999px; }
+  .badge::before { content: ""; width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
+  .badge.ok { color: var(--good); background: color-mix(in srgb, var(--good) 15%, transparent); }
+  .badge.off { color: var(--ink-2); background: var(--surface-3); }
+  .badge.err { color: var(--crit); background: color-mix(in srgb, var(--crit) 15%, transparent); }
+  .badge.heat { color: var(--heat); background: color-mix(in srgb, var(--heat) 15%, transparent); }
+  .badge.heat::before { animation: pulse 1.6s ease-in-out infinite; }
+  @keyframes pulse { 50% { opacity: .3; } }
+
+  /* buttons */
+  button { font-family: inherit; font-size: 12.5px; font-weight: 600; padding: 8px 13px; border-radius: 10px; cursor: pointer;
+           border: 1px solid var(--line); background: var(--surface-2); color: var(--ink); }
+  button:hover:not(:disabled) { border-color: var(--line-2); }
+  button.primary { background: linear-gradient(150deg, var(--accent), var(--accent-2)); color: var(--on-accent); border: none; }
+  button.danger { color: var(--crit); border-color: color-mix(in srgb, var(--crit) 35%, transparent); background: transparent; }
+  button.danger-solid { background: var(--crit); border: none; color: #fff; }
+  button.big { padding: 11px 18px; font-size: 13.5px; }
+  button:disabled { opacity: .45; cursor: not-allowed; }
+  input[type=text] { flex: 1 1 260px; min-width: 200px; padding: 8px 11px; border-radius: 10px; border: 1px solid var(--line);
+                     background: var(--surface-2); color: var(--ink); font-family: ui-monospace, monospace; font-size: 12px; }
+  select { padding: 7px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink); font: inherit; }
+  code { font-size: 11.5px; padding: 2px 7px; border-radius: 6px; background: var(--surface-3); color: var(--ink); }
+  #bridgeKey { cursor: pointer; word-break: break-all; }
+
+  /* printer hero */
+  .hero { display: flex; gap: 18px; align-items: center; }
+  .ring { position: relative; width: 112px; height: 112px; flex: none; }
+  .ring svg { transform: rotate(-90deg); }
+  .ring .pct { position: absolute; inset: 0; display: grid; place-content: center; text-align: center; }
+  .ring .pct b { font-size: 25px; font-weight: 650; letter-spacing: -.02em; }
+  .ring .pct small { font-size: 10px; color: var(--ink-2); display: block; margin-top: 1px; text-transform: uppercase; letter-spacing: .08em; }
+  .hero-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 10px; }
+  .jobfile { font-size: 13.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .metrics { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 8px; }
+  .metric { background: var(--surface-2); border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; min-width: 0; }
+  .metric label { display: block; font-size: 9.5px; color: var(--ink-3); text-transform: uppercase; letter-spacing: .08em; }
+  .metric .v { font-size: 16px; font-weight: 650; white-space: nowrap; }
+  .metric .v .u { font-size: 11px; color: var(--ink-3); font-weight: 500; }
+  .metric .t { font-size: 10.5px; color: var(--ink-2); }
+  .bar { height: 6px; border-radius: 4px; background: var(--surface-3); overflow: hidden; }
+  .bar > div { height: 100%; width: 0%; background: linear-gradient(90deg, var(--accent-2), var(--accent)); transition: width .3s ease; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-top: 12px; }
+
+  /* ACE strip */
+  .ace { display: grid; grid-template-columns: repeat(4, minmax(0,1fr)); gap: 8px; }
+  .slot { display: flex; align-items: center; gap: 9px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 11px; padding: 8px 10px; min-width: 0; }
+  .slot.empty { opacity: .5; }
+  .slot.hot { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface-2)); }
+  .sw { width: 24px; height: 24px; border-radius: 7px; flex: none; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 28%, transparent); background: var(--surface-3); }
+  .sw.sm { width: 16px; height: 16px; border-radius: 5px; }
+  .slot b { display: block; font-size: 12px; }
+  .slot span { display: block; font-size: 10.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* pending colour mapping */
+  #pendingCard { border: 1px solid color-mix(in srgb, var(--heat) 55%, var(--line)); background: color-mix(in srgb, var(--heat) 6%, var(--surface)); }
+  .maprow { display: grid; grid-template-columns: auto minmax(0,1fr) auto minmax(0,2.2fr); align-items: center; gap: 10px;
+            padding: 10px 0; border-bottom: 1px dashed var(--line-2); }
+  .maprow:last-child { border-bottom: none; }
+  .mapfil b { display: block; font-size: 12.5px; }
+  .mapfil span { font-size: 11px; color: var(--ink-2); }
+  .arrow { color: var(--ink-3); font-size: 16px; }
+  .slotpick { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .slotbtn { display: inline-flex; align-items: center; gap: 6px; padding: 6px 9px; border-radius: 9px; font-size: 11.5px; }
+  .slotbtn.sel { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+  .slotbtn.bad:not(.sel) { opacity: .55; }
+  .warnbox { margin-top: 10px; padding: 9px 11px; border-radius: 10px; font-size: 12px; line-height: 1.45;
+             background: color-mix(in srgb, var(--warn) 12%, transparent); color: var(--ink); border: 1px solid color-mix(in srgb, var(--warn) 35%, transparent); }
+
+  /* finish time */
+  .finish { display: flex; align-items: baseline; gap: 8px; padding: 8px 12px; border-radius: 10px; font-size: 12.5px; color: var(--ink-2);
+            background: color-mix(in srgb, var(--heat) 12%, transparent); border: 1px solid color-mix(in srgb, var(--heat) 30%, transparent); }
+  .finish b { color: var(--heat); font-size: 22px; font-weight: 700; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+  .finish .rem { margin-left: auto; color: var(--ink-2); font-size: 11.5px; }
+  .pcard .job { display: flex; flex-direction: column; gap: 6px; }
+  .pcard .jf { font-size: 11.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .pcard .end { display: flex; align-items: baseline; gap: 6px; font-size: 11.5px; color: var(--ink-2); }
+  .pcard .end b { color: var(--heat); font-size: 17px; font-weight: 700; font-variant-numeric: tabular-nums; }
+  .pcard .end .pc { margin-left: auto; font-weight: 650; color: var(--ink); }
+  .pcard .idle { font-size: 11.5px; color: var(--ink-3); }
+  /* printer picker */
+  .pgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 10px; }
+  .pcard { box-shadow: var(--shadow); background: var(--surface); cursor: pointer; }
+  .pcard { text-align: left; display: flex; flex-direction: column; gap: 10px; padding: 13px; border-radius: 13px;
+           background: var(--surface-2); border: 1px solid var(--line); color: var(--ink); font-weight: 500; }
+  .pcard:hover:not(:disabled) { border-color: var(--accent); }
+  .pcard.current { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+  .pcard .top { display: flex; align-items: center; gap: 10px; }
+  .pcard .ic { width: 34px; height: 34px; border-radius: 10px; display: grid; place-items: center; background: var(--surface-3); font-size: 16px; flex: none; }
+  .pcard .nm { font-size: 14px; font-weight: 650; }
+  .pcard .md { font-size: 11px; color: var(--ink-2); }
+  .pcard .dots { display: flex; gap: 5px; }
+  .pcard .dots i { width: 18px; height: 18px; border-radius: 5px; display: inline-block; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 28%, transparent); background: var(--surface-3); }
+
+  /* misc */
+  .confirm { margin-top: 12px; padding: 12px; border-radius: 11px; font-size: 12.5px; line-height: 1.45;
+             border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent); background: color-mix(in srgb, var(--warn) 9%, transparent); }
+  .confirm.stop { border-color: color-mix(in srgb, var(--crit) 45%, transparent); background: color-mix(in srgb, var(--crit) 9%, transparent); }
+  #notice { padding: 10px 13px; border-radius: 11px; font-size: 12.5px; display: none; line-height: 1.45; }
+  #notice.info { display: block; background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--ink); border: 1px solid color-mix(in srgb, var(--accent) 35%, transparent); }
+  #notice.error { display: block; background: color-mix(in srgb, var(--crit) 12%, transparent); color: var(--ink); border: 1px solid color-mix(in srgb, var(--crit) 40%, transparent); }
+  .file { display: flex; align-items: center; gap: 10px; padding: 9px 0; border-bottom: 1px solid var(--line); }
   .file:last-child { border-bottom: 0; }
-  .file-name { flex: 0 1 auto; min-width: 0; max-width: 65%; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-  .file-meta { color: var(--orca-muted, #777); font-size: 12px; white-space: nowrap; }
-  .file button { padding: 5px 10px; font-size: 12px; }
-  .confirm { margin-top: 12px; padding: 12px; border: 1px solid rgba(255,152,0,.55); border-radius: 8px;
-             background: rgba(255,152,0,.08); font-size: 13px; line-height: 1.45; }
-  .confirm.stop { border-color: rgba(244,67,54,.55); background: rgba(244,67,54,.08); }
-  .cam-wrap { position: relative; background: #000; border-radius: 8px; overflow: hidden;
-              aspect-ratio: 4 / 3; max-height: 420px; display: flex; align-items: center; justify-content: center; }
+  .file-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500; }
+  .file-meta { color: var(--ink-2); font-size: 11.5px; white-space: nowrap; }
+  .file button { padding: 5px 10px; font-size: 11.5px; }
+  .cam-wrap { position: relative; background: #000; border-radius: 12px; overflow: hidden; aspect-ratio: 4 / 3; display: flex; align-items: center; justify-content: center; margin-top: 10px; }
   #camVideo { width: 100%; height: 100%; object-fit: contain; display: block; }
-  .cam-placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
-                     text-align: center; padding: 20px; color: #bbb; font-size: 13px; line-height: 1.45; }
-  #camError { margin-top: 8px; padding: 9px 11px; border-radius: 7px; font-size: 12px;
-              background: rgba(244,67,54,.1); color: #c62828; display: none; line-height: 1.4; }
-  code { font-family: ui-monospace, monospace; font-size: 12px; padding: 2px 7px; border-radius: 5px;
-         background: var(--orca-border, #f0f0f0); }
-  #bridgeKey { cursor: pointer; }
-  #bridgeError { margin-top: 8px; padding: 9px 11px; border-radius: 7px; font-size: 12px;
-                 background: rgba(244,67,54,.1); color: #c62828; display: none; line-height: 1.4; }
-  #notice { margin-top: 14px; padding: 10px 12px; border-radius: 8px; font-size: 13px; display: none; }
-  #notice.info { display: block; background: rgba(0,150,136,.1); color: #00796b; }
-  #notice.error { display: block; background: rgba(244,67,54,.1); color: #c62828; }
-  .printer-choice:focus-visible { outline: 2px solid var(--orca-accent, #2f9e79); outline-offset: 2px; }
-  details { margin-top: 18px; }
-  pre { font-size: 11px; max-height: 220px; overflow: auto; background: var(--orca-border, #f5f5f5); padding: 10px; border-radius: 8px; text-align: left; }
+  .cam-placeholder { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; text-align: center; padding: 20px; color: #9aa; font-size: 12.5px; line-height: 1.45; }
+  #camError, #bridgeError, #watchEditError { margin-top: 8px; padding: 9px 11px; border-radius: 9px; font-size: 12px;
+             background: color-mix(in srgb, var(--crit) 12%, transparent); color: var(--crit); display: none; line-height: 1.4; }
+  details { margin-top: 4px; }
+  summary { cursor: pointer; }
+  pre { font-size: 11px; max-height: 220px; overflow: auto; background: var(--surface-2); padding: 10px; border-radius: 10px; text-align: left; }
+  .kv { display: grid; grid-template-columns: auto 1fr; gap: 6px 12px; margin-top: 10px; font-size: 12px; align-items: center; }
+  .kv .k { color: var(--ink-2); }
+  /* library + queue */
+  .chips { display: flex; gap: 7px; flex-wrap: wrap; }
+  .chip-btn { padding: 6px 12px; border-radius: 999px; font-size: 11.5px; background: var(--surface-2); color: var(--ink-2); }
+  .chip-btn.sel { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); }
+  .libgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }
+  .lcard { background: var(--surface-2); border: 1px solid var(--line); border-radius: 13px; overflow: hidden; display: flex; flex-direction: column; min-width: 0; }
+  .lthumb { height: 118px; background: var(--surface-3); display: grid; place-items: center; color: var(--ink-3); font-size: 26px; }
+  .lthumb img { width: 100%; height: 100%; object-fit: contain; }
+  .lbody { padding: 10px 11px 11px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .lname { font-size: 12.5px; font-weight: 650; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .lmeta { font-size: 11px; color: var(--ink-2); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .ldots { display: inline-flex; gap: 3px; }
+  .ldots i { width: 11px; height: 11px; border-radius: 3px; display: inline-block; box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--ink) 28%, transparent); }
+  .lactions { display: flex; gap: 6px; flex-wrap: wrap; }
+  .lactions button { padding: 6px 9px; font-size: 11.5px; }
+  .ltag { font-size: 10px; font-weight: 650; padding: 2px 7px; border-radius: 6px; background: var(--surface-3); color: var(--ink); }
+  .lform { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; padding: 8px; border-radius: 10px; background: var(--surface); border: 1px dashed var(--line-2); }
+  .lform input[type=number] { width: 54px; padding: 6px 7px; border-radius: 8px; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink); font: inherit; }
+  .lform input[type=text] { min-width: 0; flex: 1 1 110px; font-family: inherit; padding: 6px 8px; }
+  .qrow { display: grid; grid-template-columns: 22px 44px minmax(0,1fr) auto auto auto; align-items: center; gap: 10px; padding: 8px 0; border-bottom: 1px solid var(--line); }
+  .qrow:last-child { border-bottom: none; }
+  .qpos { font-size: 12px; color: var(--ink-3); font-weight: 650; text-align: center; }
+  .qthumb { width: 44px; height: 44px; border-radius: 9px; background: var(--surface-3); overflow: hidden; display: grid; place-items: center; color: var(--ink-3); }
+  .qthumb img { width: 100%; height: 100%; object-fit: contain; }
+  .qname { font-size: 12.5px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .qsub { font-size: 11px; color: var(--ink-2); display: flex; gap: 8px; align-items: center; flex-wrap: wrap; margin-top: 2px; }
+  .qsub b { color: var(--heat); }
+  .qcopies { display: inline-flex; align-items: center; gap: 4px; }
+  .qcopies button, .qbtns button { padding: 4px 8px; font-size: 11.5px; }
+  .qbtns { display: inline-flex; gap: 4px; }
+  .pcard .release { margin-top: 2px; }
+  .pcard .release button { width: 100%; }
+  .pcard .nextq { font-size: 11px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  /* costs */
+  .costgrid { display: grid; grid-template-columns: repeat(2, minmax(0,1fr)); gap: 10px; }
+  .costgrid label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; font-weight: 600; }
+  .costgrid input { padding: 8px 10px; border-radius: 9px; border: 1px solid var(--line); background: var(--surface-2); color: var(--ink); font: inherit; font-weight: 500; }
+  .money { color: var(--good); font-weight: 650; }
+  .money.price { color: var(--accent); }
+  .costline { display: flex; gap: 12px; flex-wrap: wrap; align-items: baseline; font-size: 12px; margin-top: 8px; padding: 8px 11px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line); }
+  .costline b { font-size: 15px; }
+  .slicegrid { display: grid; grid-template-columns: 96px minmax(0,1fr) auto; gap: 14px; align-items: center; }
+  .slthumb { width: 96px; height: 72px; border-radius: 11px; background: var(--surface-3); overflow: hidden; display: grid; place-items: center; font-size: 24px; color: var(--ink-3); }
+  .slthumb img { width: 100%; height: 100%; object-fit: contain; }
+  .slmoney { display: flex; gap: 18px; text-align: right; }
+  .slmoney label { display: block; font-size: 10px; text-transform: uppercase; letter-spacing: .08em; color: var(--ink-3); }
+  .slmoney b { font-size: 24px; font-weight: 700; letter-spacing: -.01em; font-variant-numeric: tabular-nums; }
+  @media (max-width: 700px) { .slicegrid { grid-template-columns: 72px minmax(0,1fr); } .slmoney { grid-column: 1 / -1; justify-content: flex-start; text-align: left; } }
+  .objtable { width: 100%; border-collapse: collapse; font-size: 12px; }
+  .objtable th { text-align: right; font-size: 10px; text-transform: uppercase; letter-spacing: .06em; color: var(--ink-3); font-weight: 600; padding: 6px 8px; border-bottom: 1px solid var(--line); }
+  .objtable th:first-child, .objtable td:first-child { text-align: left; }
+  .objtable td { text-align: right; padding: 7px 8px; border-bottom: 1px dashed var(--line-2); font-variant-numeric: tabular-nums; }
+  .objtable tr:last-child td { border-bottom: none; }
+  .objtable td.nm { max-width: 320px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-weight: 600; }
+  .perpiece { display: flex; gap: 14px; align-items: baseline; flex-wrap: wrap; padding: 9px 12px; border-radius: 11px;
+              background: color-mix(in srgb, var(--accent) 9%, var(--surface-2)); border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line)); }
+  .perpiece b { font-size: 18px; }
 </style>
 </head>
 <body>
 <div class="wrap">
-  <div class="row">
-    <div>
-      <h1 id="printerName">No printer selected</h1>
+
+  <div class="topbar">
+    <div class="logo">MV</div>
+    <div class="who">
+      <h1 id="printerName">Nenhuma impressora</h1>
       <div class="muted" id="printerModel"></div>
     </div>
-    <div class="spacer"></div>
     <span id="conn" class="badge off">Offline</span>
-  </div>
-
-  <div class="row" style="margin-top:14px">
-    <span class="muted" id="loginState">Checking sign-in…</span>
     <div class="spacer"></div>
-    <button id="btnSelect">Select printer</button>
+    <span class="pill" id="loginState">Verificando login…</span>
   </div>
 
   <div class="muted" id="autoNote" style="display:none">
-    Monitoring starts automatically with the selected printer.
+    O monitoramento começa sozinho com a impressora selecionada.
   </div>
 
   <div id="notice"></div>
 
-  <div id="picker" class="card" style="margin-top:14px; display:none">
-    <div class="row">
-      <b>Choose a printer</b>
+  <div id="picker">
+    <div class="row" style="margin-bottom:8px">
+      <div class="eyebrow" style="margin:0">Impressoras</div>
+      <span class="muted" id="pickerAge"></span>
       <div class="spacer"></div>
-      <button id="pickerClose">Close</button>
+      <button id="btnSelect">Atualizar</button>
+      <button id="pickerClose" style="display:none"></button>
     </div>
-    <div id="pickerList" style="margin-top:10px"></div>
+    <div id="pickerList" class="pgrid"><div class="muted">Carregando impressoras…</div></div>
   </div>
 
-  <div class="section">Direct print from OrcaSlicer</div>
-  <div class="card" style="margin-top:10px">
+  <div id="pendingCard" class="card" style="display:none">
     <div class="row">
-      <b>Local bridge</b>
-      <span id="bridgeBadge" class="badge off">Starting…</span>
+      <span class="badge heat">Aguardando você</span>
+      <b style="font-size:14px">Confirme as cores do ACE</b>
       <div class="spacer"></div>
-      <button id="btnBridgeCopy">Copy API key</button>
+      <span class="muted" id="pendingWhere"></span>
     </div>
-    <div class="row" style="margin-top:10px">
-      <span class="muted">Host</span><code>127.0.0.1</code>
-      <span class="muted">Port</span><code id="bridgePort">5766</code>
-      <span class="muted">API key</span><code id="bridgeKey" title="Click to select">—</code>
+    <div class="muted" style="margin-top:6px">
+      <span id="pendingName"></span> já está na nuvem. Escolha de qual slot sai cada cor e clique em Imprimir.
     </div>
-    <div class="muted" style="margin-top:8px; line-height:1.5">
-      In OrcaSlicer open <b>Printer settings → Physical Printer</b>, choose
-      <b>Octo/Klipper</b>, and enter <code id="bridgeHost">127.0.0.1:5766</code>
-      as the <b>Hostname</b> plus the API key below. Then press <b>Print</b>
-      and choose <b>Upload and Print</b> in the send dialog: OrcaSlicer sends
-      the job to this bridge, which uploads it to Anycubic Cloud and starts it
-      on the selected printer. No export folder and no manual upload needed.
-    </div>
-    <div id="bridgeError"></div>
-    <div class="muted" id="bridgeLast" style="margin-top:8px"></div>
-  </div>
-
-  <div class="section">Temperatures</div>
-  <div class="cards">
-    <div class="card">
-      <div class="value"><span id="nozzle">—</span>°C</div>
-      <div class="label">Nozzle</div>
-      <div class="muted" style="margin-top:6px">Target <span id="nozzleTarget">—</span>°C</div>
-    </div>
-    <div class="card">
-      <div class="value"><span id="bed">—</span>°C</div>
-      <div class="label">Bed</div>
-      <div class="muted" style="margin-top:6px">Target <span id="bedTarget">—</span>°C</div>
-    </div>
-    <div class="card">
-      <div class="value" id="printState">—</div>
-      <div class="label">Print state</div>
-      <div class="muted" style="margin-top:6px">Layer <span id="layer">—</span></div>
-    </div>
-    <div class="card">
-      <div class="value"><span id="progress">—</span>%</div>
-      <div class="label">Progress</div>
-      <div class="bar"><div id="bar"></div></div>
+    <div id="pendingRows" style="margin-top:8px"></div>
+    <div id="pendingCost" class="costline" style="display:none"></div>
+    <div id="pendingWarn" class="warnbox" style="display:none"></div>
+    <div class="actions" style="justify-content:flex-end">
+      <button id="pendingCancel">Cancelar envio</button>
+      <button id="pendingGo" class="primary big">Imprimir</button>
     </div>
   </div>
 
-  <div class="section">Current job</div>
-  <div class="card" style="margin-top:10px">
-    <div class="row"><span class="muted">File</span><span id="file">—</span></div>
-    <div class="row" style="margin-top:6px"><span class="muted">Remaining</span><span id="remaining">—</span></div>
-    <div class="row" style="margin-top:6px"><span class="muted">Last data from printer</span><span id="lastMsg">—</span></div>
-    <div class="row" style="margin-top:12px">
-      <button id="btnPause">Pause</button>
-      <button id="btnResume">Resume</button>
-      <button id="btnStopPrint" class="danger">Stop</button>
-      <span class="muted" id="jobHint">Controls activate while a job is running.</span>
-    </div>
-    <div id="controlConfirm" class="confirm" style="display:none">
-      <div id="controlConfirmText"></div>
-      <div class="row" style="margin-top:10px">
-        <div class="spacer"></div>
-        <button id="controlConfirmCancel">Cancel</button>
-        <button id="controlConfirmGo" class="danger-solid">Stop print</button>
-      </div>
-    </div>
-  </div>
-
-  <div class="section">Camera</div>
-  <div class="card" style="margin-top:10px">
-    <div class="row">
-      <b>Live view</b>
-      <span id="camBadge" class="badge off">Camera off</span>
-      <div class="spacer"></div>
-      <button id="btnCamStart" class="primary">Start camera</button>
-      <button id="btnCamReconnect">Reconnect</button>
-      <button id="btnCamStop">Stop camera</button>
-    </div>
-    <div class="cam-wrap" style="margin-top:10px">
-      <video id="camVideo" autoplay muted playsinline></video>
-      <div id="camPlaceholder" class="cam-placeholder">Camera is off. Start the camera to view the live stream.</div>
-    </div>
-    <div class="row" style="margin-top:8px">
-      <span class="muted" id="camStats"></span>
-      <div class="spacer"></div>
-      <span class="muted" id="camHint">Live view uses the printer's cloud camera and does not affect the print.</span>
-    </div>
-    <div id="camError"></div>
-  </div>
-
-  <div class="section">Print from folder</div>
-  <div class="card" style="margin-top:10px">
-    <div class="row">
+  <div id="sliceCard" class="card" style="display:none">
+    <div class="slicegrid">
+      <div class="slthumb" id="slThumb">🧩</div>
       <div style="min-width:0">
-        <div><b id="watchDir">—</b></div>
-        <div class="muted" id="watchHint">Newest .gcode files in the watch folder.</div>
+        <div class="row">
+          <div class="eyebrow" style="margin:0">Último fatiamento</div>
+          <span class="badge heat" id="slBusy" style="display:none">Fatiando…</span>
+        </div>
+        <div class="jobfile" id="slName" style="margin-top:4px">—</div>
+        <div class="lmeta" id="slMeta" style="margin-top:4px"></div>
       </div>
+      <div class="slmoney">
+        <div><label>Custo bruto</label><b class="money" id="slGross">—</b></div>
+        <div><label>Preço sugerido</label><b class="money price" id="slPrice">—</b></div>
+      </div>
+    </div>
+    <div class="muted" id="slBreak" style="margin-top:8px"></div>
+    <div id="slObjects" style="display:none; margin-top:10px"></div>
+  </div>
+
+  <div class="grid2">
+    <div class="col">
+
+      <div class="card">
+        <div class="eyebrow">Impressão atual</div>
+        <div class="hero">
+          <div class="ring">
+            <svg width="112" height="112" viewBox="0 0 112 112">
+              <circle cx="56" cy="56" r="48" fill="none" stroke="var(--surface-3)" stroke-width="10"></circle>
+              <circle id="ringArc" cx="56" cy="56" r="48" fill="none" stroke="var(--accent)" stroke-width="10"
+                      stroke-linecap="round" stroke-dasharray="301.6" stroke-dashoffset="301.6"></circle>
+            </svg>
+            <div class="pct"><b><span id="progress">—</span>%</b><small id="printState">—</small></div>
+          </div>
+          <div class="hero-meta">
+            <div class="jobfile" id="file">—</div>
+            <div class="finish" id="finishBox" style="display:none">
+              <span>Termina às</span><b id="finishAt">—</b><span class="rem" id="finishIn"></span>
+            </div>
+            <div class="bar"><div id="bar"></div></div>
+            <div class="metrics">
+              <div class="metric"><label>Bico</label><div class="v"><span id="nozzle">—</span><span class="u">°C</span></div><div class="t">alvo <span id="nozzleTarget">—</span>°</div></div>
+              <div class="metric"><label>Mesa</label><div class="v"><span id="bed">—</span><span class="u">°C</span></div><div class="t">alvo <span id="bedTarget">—</span>°</div></div>
+              <div class="metric"><label>Camada</label><div class="v" id="layer">—</div><div class="t">&nbsp;</div></div>
+              <div class="metric"><label>Restante</label><div class="v" id="remaining">—</div><div class="t">dados há <span id="lastMsg">—</span></div></div>
+            </div>
+          </div>
+        </div>
+        <div class="actions">
+          <button id="btnPause">Pausar</button>
+          <button id="btnResume">Continuar</button>
+          <button id="btnStopPrint" class="danger">Parar</button>
+          <span class="muted" id="jobHint">Os controles ativam durante uma impressão.</span>
+        </div>
+        <div id="controlConfirm" class="confirm" style="display:none">
+          <div id="controlConfirmText"></div>
+          <div class="row" style="margin-top:10px">
+            <div class="spacer"></div>
+            <button id="controlConfirmCancel">Cancelar</button>
+            <button id="controlConfirmGo" class="danger-solid">Parar impressão</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="margin-bottom:10px">
+          <div class="eyebrow" style="margin:0">ACE · slots carregados</div>
+          <div class="spacer"></div>
+          <span class="muted" id="aceHint"></span>
+        </div>
+        <div id="aceStrip" class="ace"><div class="muted">Sem dados do ACE.</div></div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <div class="eyebrow" style="margin:0">Imprimir de uma pasta</div>
+          <div class="spacer"></div>
+          <button id="btnWatchEdit">Trocar pasta</button>
+          <button id="btnRefreshFiles">Atualizar</button>
+        </div>
+        <div style="margin-top:6px"><b id="watchDir" class="mono">—</b></div>
+        <div class="muted" id="watchHint">G-codes mais recentes da pasta.</div>
+        <div id="watchEdit" style="display:none; margin-top:10px">
+          <div class="row">
+            <input id="watchPath" type="text" spellcheck="false" placeholder="~/Downloads">
+            <button id="watchSave" class="primary">Salvar</button>
+            <button id="watchCancel">Cancelar</button>
+          </div>
+          <div class="row" id="watchRoots" style="margin-top:8px"></div>
+          <div class="muted" style="margin-top:8px">Use uma pasta dentro de Downloads, Mesa (Desktop) ou Documentos. Vazio = pasta padrão.</div>
+          <div id="watchEditError"></div>
+        </div>
+        <div id="fileList" style="margin-top:8px"><div class="muted">Carregando arquivos…</div></div>
+
+        <div id="uploadBox" style="display:none; margin-top:12px">
+          <div class="row">
+            <span class="muted" id="uploadPhase">Enviando…</span>
+            <div class="spacer"></div>
+            <span class="muted" id="uploadPct">0%</span>
+          </div>
+          <div class="bar" style="margin-top:6px"><div id="uploadBar"></div></div>
+        </div>
+
+        <div id="confirmBox" class="confirm" style="display:none">
+          <div id="confirmText"></div>
+          <div class="row" style="margin-top:10px">
+            <div class="spacer"></div>
+            <button id="confirmCancel">Cancelar</button>
+            <button id="confirmGo" class="primary">Enviar e escolher cores</button>
+          </div>
+        </div>
+      </div>
+
+    </div>
+    <div class="col">
+
+      <div class="card">
+        <div class="row">
+          <div class="eyebrow" style="margin:0">Câmera</div>
+          <span id="camBadge" class="badge off">Desligada</span>
+          <div class="spacer"></div>
+          <button id="btnCamStart" class="primary">Ligar</button>
+          <button id="btnCamReconnect">Reconectar</button>
+          <button id="btnCamStop">Desligar</button>
+        </div>
+        <div class="cam-wrap">
+          <video id="camVideo" autoplay muted playsinline></video>
+          <div id="camPlaceholder" class="cam-placeholder">Câmera desligada.</div>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <span class="muted" id="camStats"></span>
+          <div class="spacer"></div>
+          <span class="muted" id="camHint"></span>
+        </div>
+        <div id="camError"></div>
+      </div>
+
+      <div class="card" id="costCard">
+        <div class="row">
+          <div class="eyebrow" style="margin:0">Custos</div>
+          <span class="muted" id="costExample"></span>
+          <div class="spacer"></div>
+          <button id="costToggle">Ajustar</button>
+        </div>
+        <div class="kv" id="costSummary" style="margin-top:8px"></div>
+        <div id="costForm" style="display:none; margin-top:10px">
+          <div class="costgrid">
+            <label>Filamento <span class="muted">R$/kg</span><input type="number" step="0.01" min="0" id="c_price_per_kg"></label>
+            <label>Falha <span class="muted">%</span><input type="number" step="0.5" min="0" id="c_failure_pct"></label>
+            <label>Markup <span class="muted">× custo bruto</span><input type="number" step="0.1" min="0" id="c_markup"></label>
+            <label>Depreciação <span class="muted">R$/h</span><input type="number" step="0.01" min="0" id="c_deprec_per_hour"></label>
+            <label>Potência média <span class="muted">W</span><input type="number" step="1" min="0" id="c_power_w"></label>
+            <label>Energia <span class="muted">R$/kWh</span><input type="number" step="0.01" min="0" id="c_kwh_price"></label>
+          </div>
+          <div class="muted" style="margin-top:8px; line-height:1.5">
+            Custo bruto = (filamento + energia + depreciação) × (1 + falha). Preço = custo bruto × markup.
+            Deixe potência ou depreciação em 0 para não contar.
+          </div>
+          <div class="actions" style="justify-content:flex-end">
+            <button id="costCancel">Cancelar</button>
+            <button id="costSave" class="primary">Salvar</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row">
+          <div class="eyebrow" style="margin:0">Imprimir direto do Orca</div>
+          <span id="bridgeBadge" class="badge off">Iniciando…</span>
+          <div class="spacer"></div>
+          <button id="btnBridgeCopy">Copiar chave</button>
+        </div>
+        <div class="kv">
+          <span class="k">Host</span><span><code id="bridgeHost">127.0.0.1:5766</code> <span class="muted">porta <span id="bridgePort">5766</span></span></span>
+          <span class="k">Chave</span><code id="bridgeKey" title="Clique para selecionar">—</code>
+        </div>
+        <div class="muted" style="margin-top:10px; line-height:1.5">
+          Impressora física <b>Octo/Klipper</b> com esse host e chave. Em <b>Imprimir → Upload and Print</b>,
+          o arquivo sobe para a nuvem e espera aqui você confirmar as cores do ACE.
+        </div>
+        <div id="bridgeError"></div>
+        <div class="muted" id="bridgeLast" style="margin-top:8px"></div>
+      </div>
+
+      <div id="signinBlock" class="card">
+        <div class="eyebrow">Login</div>
+        <div class="muted" style="line-height:1.5">
+          Cole o token RS256 do Anycubic Slicer Next na aba <b>Configuração</b> deste plugin
+          (Arquivo › Plugins) e clique em <b>Save &amp; sign in</b>.
+        </div>
+      </div>
+
+      <details>
+        <summary class="muted">Dados brutos (MQTT)</summary>
+        <pre id="raw">—</pre>
+      </details>
+
+    </div>
+  </div>
+
+  <div class="card" id="queueCard">
+    <div class="row">
+      <div class="eyebrow" style="margin:0">Fila de impressão</div>
+      <span class="muted" id="queueSummary"></span>
       <div class="spacer"></div>
-      <button id="btnWatchEdit">Change folder</button>
-      <button id="btnRefreshFiles">Refresh</button>
+      <span class="muted">Libere pelo botão no cartão de cada impressora.</span>
     </div>
-    <div id="watchEdit" style="display:none; margin-top:10px">
-      <div class="row">
-        <input id="watchPath" type="text" spellcheck="false" placeholder="~/Downloads">
-        <button id="watchSave" class="primary">Save</button>
-        <button id="watchCancel">Cancel</button>
-      </div>
-      <div class="row" id="watchRoots" style="margin-top:8px"></div>
-      <div class="muted" style="margin-top:8px">
-        Enter a folder inside Downloads, Desktop or Documents. Leave it empty
-        to use the default folder.
-      </div>
-      <div id="watchEditError"></div>
-    </div>
-    <div id="fileList" style="margin-top:8px"><div class="muted">Loading files…</div></div>
-
-    <div id="uploadBox" style="display:none; margin-top:12px">
-      <div class="row">
-        <span class="muted" id="uploadPhase">Uploading…</span>
-        <div class="spacer"></div>
-        <span class="muted" id="uploadPct">0%</span>
-      </div>
-      <div class="bar"><div id="uploadBar"></div></div>
-    </div>
-
-    <div id="confirmBox" class="confirm" style="display:none">
-      <div id="confirmText"></div>
-      <div class="row" style="margin-top:10px">
-        <div class="spacer"></div>
-        <button id="confirmCancel">Cancel</button>
-        <button id="confirmGo" class="primary">Upload &amp; start print</button>
-      </div>
-    </div>
+    <div id="queueList" style="margin-top:10px"><div class="muted">Fila vazia. Use “+ Fila” numa peça do banco.</div></div>
   </div>
 
-  <div id="signinBlock">
-    <div class="section">Sign-in &amp; configuration</div>
-    <div class="card" style="margin-top:10px">
-      <div class="muted">
-        Paste the RS256 access token in this plugin's <b>Config</b> tab
-        (File &gt; Plugins &gt; Anycubic Cloud &gt; Config), or run the
-        <b>Anycubic Login</b> script from the Plugins dialog.
-      </div>
+  <div class="card" id="libCard">
+    <div class="row">
+      <div class="eyebrow" style="margin:0">Banco de impressões</div>
+      <span class="muted" id="libCount"></span>
+      <div class="spacer"></div>
+      <input id="libSearch" type="text" spellcheck="false" placeholder="Buscar peça…" style="flex:0 1 240px;min-width:160px;font-family:inherit">
+    </div>
+    <div class="chips" id="libCats" style="margin-top:10px"></div>
+    <div id="libGrid" class="libgrid" style="margin-top:10px">
+      <div class="muted">O banco enche sozinho: no Orca, use <b>Upload</b> (ou Upload and Print) na impressora física. Cada arquivo fica guardado na nuvem e pode ser impresso de novo daqui, sem abrir o projeto.</div>
     </div>
   </div>
-
-  <details>
-    <summary class="muted">Raw MQTT payloads</summary>
-    <pre id="raw">—</pre>
-  </details>
 </div>
-
 <script>
 (function () {
   var B = window.orca;
@@ -5052,9 +6385,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   function age(sec) {
     if (sec === null || sec === undefined) return "—";
-    if (sec < 90) return Math.round(sec) + "s ago";
-    if (sec < 5400) return Math.round(sec / 60) + " min ago";
-    return Math.round(sec / 3600) + " h ago";
+    if (sec < 90) return Math.round(sec) + "s";
+    if (sec < 5400) return Math.round(sec / 60) + " min";
+    return Math.round(sec / 3600) + " h";
   }
   function duration(minutes) {
     if (minutes === null || minutes === undefined) return null;
@@ -5080,17 +6413,17 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     fileRows.forEach(function (row) {
       row.upload.disabled = !canUpload;
       row.print.disabled = !canPrint;
-      row.print.title = !d.login ? "Sign in first"
-        : !hasPrinter ? "Select a printer first"
-        : !online ? "The printer is offline on Anycubic Cloud"
-        : d.printing ? "A print is already in progress"
-        : uploadActive() ? "An upload is already in progress" : "";
-      row.upload.title = !d.login ? "Sign in first"
-        : uploadActive() ? "An upload is already in progress" : "";
+      row.print.title = !d.login ? "Faça login antes"
+        : !hasPrinter ? "Selecione uma impressora antes"
+        : !online ? "A impressora está offline na nuvem"
+        : d.printing ? "Já tem uma impressão rodando"
+        : uploadActive() ? "Já tem um envio em andamento" : "";
+      row.upload.title = !d.login ? "Faça login antes"
+        : uploadActive() ? "Já tem um envio em andamento" : "";
     });
     $("confirmGo").disabled = !canPrint || !pending;
     if (busy && pending && d.printing) {
-      $("confirmGo").title = "A print is already in progress";
+      $("confirmGo").title = "Já tem uma impressão rodando";
     } else {
       $("confirmGo").title = "";
     }
@@ -5105,21 +6438,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     $("btnStopPrint").disabled = !(job.can_stop && !busy);
     var hint;
     if (!d.login) {
-      hint = "Sign in to use print controls.";
+      hint = "Faça login para usar os controles.";
     } else if (!d.printer || !d.printer.name) {
-      hint = "Select a printer first.";
+      hint = "Selecione uma impressora.";
     } else if (!d.printer.online) {
-      hint = "The printer is offline on Anycubic Cloud.";
+      hint = "A impressora está offline na nuvem.";
     } else if (busy) {
-      hint = "Sending command…";
+      hint = "Enviando comando…";
     } else if (job.active) {
-      hint = job.paused ? "The printer reports this job as paused."
-        : "Active job #" + (job.id === null || job.id === undefined ? "—" : job.id);
+      hint = job.paused ? "A impressora informa que está pausada."
+        : "Impressão #" + (job.id === null || job.id === undefined ? "—" : job.id);
       if (job.error) hint += " · " + job.error;
     } else if (job.error) {
-      hint = "Job status unavailable: " + job.error;
+      hint = "Status indisponível: " + job.error;
     } else {
-      hint = "Controls activate while a job is running.";
+      hint = "Os controles ativam durante uma impressão.";
     }
     $("jobHint").textContent = hint;
     if (pendingControl) {
@@ -5139,16 +6472,16 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var printer = (d.printer && d.printer.name) || "the printer";
     var text, label;
     if (action === "stop") {
-      text = "Stop “" + file + "” on " + printer + " now? " +
-        "The job will be cancelled and cannot be resumed.";
-      label = "Stop print";
+      text = "Parar “" + file + "” na " + printer + " agora? " +
+        "A impressão é cancelada e não dá para continuar depois.";
+      label = "Parar impressão";
     } else if (action === "pause") {
-      text = "Pause “" + file + "” on " + printer + "? " +
-        "The printer will stop moving until you resume it.";
-      label = "Pause print";
+      text = "Pausar “" + file + "” na " + printer + "? " +
+        "A impressora fica parada até você continuar.";
+      label = "Pausar";
     } else {
-      text = "Resume “" + file + "” on " + printer + "?";
-      label = "Resume print";
+      text = "Continuar “" + file + "” na " + printer + "?";
+      label = "Continuar";
     }
     $("controlConfirmText").textContent = text;
     var go = $("controlConfirmGo");
@@ -5214,21 +6547,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var hint = $("watchHint");
     if (stalled) {
       hint.textContent = watch.error ||
-        "The watch-folder scan is stuck. macOS may be waiting for file-access permission.";
+        "A leitura da pasta travou. O macOS pode estar esperando permissão de acesso.";
       hint.style.color = "#c62828";
     } else if (watch.error) {
       hint.textContent = watch.error;
       hint.style.color = "#c62828";
     } else if (scanning) {
-      hint.textContent = "Scanning the watch folder…";
+      hint.textContent = "Lendo a pasta…";
       hint.style.color = "";
     } else if (watch.status === "idle") {
-      hint.textContent = "Waiting for the first watch-folder scan…";
+      hint.textContent = "Aguardando a primeira leitura da pasta…";
       hint.style.color = "";
     } else if (dir) {
       var updated = (watch.scan_age === null || watch.scan_age === undefined)
         ? "" : " Updated " + age(watch.scan_age) + ".";
-      hint.textContent = "Newest .gcode files in the watch folder." + updated;
+      hint.textContent = "G-codes mais recentes da pasta." + updated;
       hint.style.color = "";
     }
     $("btnRefreshFiles").disabled = scanning;
@@ -5275,14 +6608,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       meta.textContent = (f.size_text || "") + " · " + age(f.age);
 
       var upload = document.createElement("button");
-      upload.textContent = "Upload";
+      upload.textContent = "Só enviar";
       upload.onclick = function () {
         B.postMessage({ type: "upload", path: f.path, start: false });
       };
 
       var print = document.createElement("button");
       print.className = "primary";
-      print.textContent = "Upload + print";
+      print.textContent = "Enviar e imprimir";
       print.onclick = function () { showConfirm(f); };
 
       row.appendChild(name);
@@ -5299,13 +6632,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     bridgeKey = b.api_key || "";
     var badge = $("bridgeBadge");
     if (b.running) {
-      badge.textContent = "Listening";
+      badge.textContent = "Pronta";
       badge.className = "badge ok";
     } else if (b.error) {
-      badge.textContent = "Not running";
+      badge.textContent = "Parada";
       badge.className = "badge err";
     } else {
-      badge.textContent = "Starting…";
+      badge.textContent = "Iniciando…";
       badge.className = "badge off";
     }
     $("bridgePort").textContent = b.port || 5766;
@@ -5322,19 +6655,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       err.style.display = "none";
     }
     var last = [];
-    if (b.last_job) last.push("Last bridge job: " + b.last_job);
+    if (b.last_job) last.push("Último envio: " + b.last_job);
     if (b.last_error) last.push(b.last_error);
     $("bridgeLast").textContent = last.join(" · ");
   }
   function copyBridgeKey() {
     if (!bridgeKey) {
-      showNotice("The local bridge is still starting.", true);
+      showNotice("A ponte local ainda está iniciando.", true);
       return;
     }
     function done(ok) {
       showNotice(ok
-        ? "API key copied. Paste it into the printer's API key field."
-        : "Select the key on the dashboard and copy it manually.", !ok);
+        ? "Chave copiada. Cole no campo de chave da impressora física."
+        : "Selecione a chave no painel e copie manualmente.", !ok);
     }
     if (navigator.clipboard && navigator.clipboard.writeText) {
       navigator.clipboard.writeText(bridgeKey).then(
@@ -5367,15 +6700,15 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     $("uploadBar").style.background = up.phase === "error" ? "#e53935" : "";
     $("uploadPct").textContent = Math.round(up.done && up.ok !== false ? 100 : pct) + "%";
     var labels = {
-      lock: "Reserving cloud storage",
-      upload: "Uploading G-code",
-      claim: "Registering cloud file",
-      unlock: "Finishing upload",
-      start: "Starting print",
-      done: "Upload complete",
-      error: "Upload failed"
+      lock: "Reservando espaço na nuvem",
+      upload: "Enviando G-code",
+      claim: "Registrando o arquivo",
+      unlock: "Finalizando envio",
+      start: "Iniciando impressão",
+      done: "Envio concluído",
+      error: "Falha no envio"
     };
-    var text = labels[up.phase] || "Working";
+    var text = labels[up.phase] || "Trabalhando";
     if (up.name) text += " — " + up.name;
     $("uploadPhase").textContent = text;
     updateFileButtons();
@@ -5386,55 +6719,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     pending = item;
     var name = (d.printer && d.printer.name) || "the selected printer";
     $("confirmText").textContent =
-      "Upload “" + item.name + "” and start printing on " + name + " now? " +
-      "The printer starts immediately. You can pause or stop it from this " +
-      "dashboard after it starts.";
+      "Enviar “" + item.name + "” para " + name + "? Depois do envio você escolhe as cores do ACE " +
+      "e só então a impressão começa.";
     $("confirmBox").style.display = "block";
     updateFileButtons();
   }
   function hideConfirm() {
     pending = null;
     $("confirmBox").style.display = "none";
-  }
-  function renderPrinters(d) {
-    var box = $("picker");
-    box.style.display = "block";
-    var list = $("pickerList");
-    list.innerHTML = "";
-    if (d.error) {
-      list.innerHTML = '<div class="muted">' + d.error.replace(/</g, "&lt;") + "</div>";
-      return;
-    }
-    var items = d.items;
-    if (typeof items === "string") {
-      try { items = JSON.parse(items); } catch (e) { items = []; }
-    }
-    if (!Array.isArray(items)) items = [];
-    if (!items.length) {
-      list.innerHTML = '<div class="muted">No FDM printers on this Anycubic account.</div>';
-      return;
-    }
-    items.forEach(function (p) {
-      var row = document.createElement('button');
-      row.type = 'button';
-      row.className = 'row printer-choice';
-      row.style.cssText = 'width:100%;font:inherit;color:inherit;text-align:left;'
-        + 'background:transparent;padding:8px;border:1px solid '
-        + 'var(--orca-border,#e3e3e3);border-radius:8px;margin-bottom:6px;'
-        + 'cursor:pointer';
-      row.setAttribute('aria-label', 'Select ' + (p.name || 'printer'));
-      var badge = p.online
-        ? '<span class="badge ok">Online</span>'
-        : '<span class="badge off">Offline</span>';
-      row.innerHTML = '<b>' + (p.name || 'Printer').replace(/</g, "&lt;") + '</b>' +
-                      '<span class="muted">' + (p.model || '') + '</span>' +
-                      '<span class="spacer"></span>' + badge;
-      row.onclick = function () {
-        list.innerHTML = '<div class="muted">Selecting…</div>';
-        B.postMessage({ type: 'pick_printer', id: p.id });
-      };
-      list.appendChild(row);
-    });
   }
   function camSetBadge(text, cls) {
     var badge = $("camBadge");
@@ -5462,9 +6754,9 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   }
   function camIdle(text) {
     camState = "idle";
-    camSetBadge("Camera off", "off");
+    camSetBadge("Desligada", "off");
     $("camPlaceholder").textContent =
-      text || "Camera is off. Start the camera to view the live stream.";
+      text || "Câmera desligada.";
     $("camPlaceholder").style.display = "flex";
     $("camStats").textContent = "";
     updateCameraControls();
@@ -5473,8 +6765,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var wasError = camState === "error";
     camCleanup();
     camState = "error";
-    camSetBadge("Camera error", "err");
-    $("camPlaceholder").textContent = "Camera unavailable.";
+    camSetBadge("Erro", "err");
+    $("camPlaceholder").textContent = "Câmera indisponível.";
     $("camPlaceholder").style.display = "flex";
     $("camError").textContent = message || "The camera stream could not be opened.";
     $("camError").style.display = "block";
@@ -5485,8 +6777,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (camState === "starting" || camState === "connecting") return;
     camCleanup();
     camState = "starting";
-    camSetBadge("Opening camera…", "off");
-    $("camPlaceholder").textContent = "Opening the printer camera…";
+    camSetBadge("Abrindo…", "off");
+    $("camPlaceholder").textContent = "Abrindo a câmera da impressora…";
     $("camPlaceholder").style.display = "flex";
     $("camError").style.display = "none";
     $("camStats").textContent = "";
@@ -5496,7 +6788,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   function camStop(silent) {
     var wasActive = camState !== "idle";
     camCleanup();
-    camIdle("Camera is off. Start the camera to view the live stream.");
+    camIdle("Câmera desligada.");
     $("camError").style.display = "none";
     if (!silent && wasActive) B.postMessage({ type: "webcam_stop" });
   }
@@ -5513,7 +6805,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     camCleanup();
     camState = "connecting";
     camSetBadge("Connecting…", "off");
-    $("camPlaceholder").textContent = "Connecting to the printer camera…";
+    $("camPlaceholder").textContent = "Conectando à câmera…";
     $("camPlaceholder").style.display = "flex";
     $("camError").style.display = "none";
     $("camStats").textContent = "";
@@ -5848,8 +7140,8 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
     if (d.state === "starting" && camState === "idle") {
       camState = "starting";
-      camSetBadge("Opening camera…", "off");
-      $("camPlaceholder").textContent = "Opening the printer camera…";
+      camSetBadge("Abrindo…", "off");
+      $("camPlaceholder").textContent = "Abrindo a câmera da impressora…";
       $("camPlaceholder").style.display = "flex";
       updateCameraControls();
     }
@@ -5864,22 +7156,561 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     $("btnCamReconnect").disabled = !active && camState !== "error";
     $("btnCamStop").disabled = !active && camState !== "error";
     var hint;
-    if (!d.login) hint = "Sign in to use the camera.";
-    else if (!hasPrinter) hint = "Select a printer first.";
-    else if (!online) hint = "The printer is offline on Anycubic Cloud.";
+    if (!d.login) hint = "Faça login para usar a câmera.";
+    else if (!hasPrinter) hint = "Selecione uma impressora.";
+    else if (!online) hint = "A impressora está offline na nuvem.";
     else if (!monitoring) hint = "Connecting to the printer's cloud session…";
-    else if (camState === "live") hint = "Live view. The camera does not affect the print.";
-    else if (camState === "starting" || camState === "connecting") hint = "Opening the camera…";
-    else if (camState === "error") hint = "Camera unavailable. Check the printer and try again.";
-    else hint = "Start the camera to view the printer.";
+    else if (camState === "live") hint = "Ao vivo. A câmera não interfere na impressão.";
+    else if (camState === "starting" || camState === "connecting") hint = "Abrindo a câmera…";
+    else if (camState === "error") hint = "Câmera indisponível. Confira a impressora e tente de novo.";
+    else hint = "Ligue a câmera para ver a impressora.";
     $("camHint").textContent = hint;
   }
+  // ---- Maker Vita: ACE slots, colour confirmation, printer cards -------------
+  function esc(text) {
+    return String(text === null || text === undefined ? "" : text)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+  function family(t) {
+    var s = String(t || "").toUpperCase().replace(/-/g, " ");
+    var fams = ["PETG", "PLA", "ABS", "ASA", "TPU", "PVA", "PA", "PC", "HIPS"];
+    for (var i = 0; i < fams.length; i++) { if (s.indexOf(fams[i]) === 0) return fams[i]; }
+    return s.split(" ")[0];
+  }
+  var pendId = null, pendMap = [], pendSending = false;
+
+  function renderAce(slots, pend) {
+    var box = $("aceStrip");
+    slots = Array.isArray(slots) ? slots : [];
+    if (!slots.length) {
+      box.innerHTML = '<div class="muted">Sem dados do ACE para esta impressora.</div>';
+      $("aceHint").textContent = "";
+      return;
+    }
+    var hot = {};
+    if (pend && Array.isArray(pend.mapping)) {
+      (pendId === pend.id ? pendMap : pend.mapping).forEach(function (s) { hot[s] = true; });
+    }
+    var sig = JSON.stringify(slots) + JSON.stringify(hot);
+    if (box.getAttribute("data-sig") === sig) return;
+    box.setAttribute("data-sig", sig);
+    box.innerHTML = slots.map(function (s) {
+      var cls = "slot" + (s.loaded ? "" : " empty") + (hot[s.index] ? " hot" : "");
+      var pct = (s.percent !== null && s.percent !== undefined && s.loaded) ? " · " + s.percent + "%" : "";
+      return '<div class="' + cls + '"><i class="sw" style="background:' + (s.hex || "transparent") + '"></i>' +
+             '<div style="min-width:0"><b>Slot ' + esc(s.label) + '</b><span>' +
+             (s.loaded ? esc(s.type) + pct : "vazio") + '</span></div></div>';
+    }).join("");
+    var loaded = slots.filter(function (s) { return s.loaded; }).length;
+    $("aceHint").textContent = loaded + " de " + slots.length + " carregados";
+  }
+
+  function pendWarnings(pend) {
+    var bySlot = {};
+    (pend.slots || []).forEach(function (s) { bySlot[s.index] = s; });
+    var out = [], count = {};
+    (pend.filaments || []).forEach(function (f, i) {
+      var slot = pendMap[i];
+      if (slot === -1 || slot === undefined) return;
+      count[slot] = (count[slot] || 0) + 1;
+      var s = bySlot[slot];
+      if (!s || !s.loaded) { out.push("Cor " + (f.paint_index + 1) + ": o slot " + (slot + 1) + " está vazio."); return; }
+      if (family(f.type) !== family(s.type)) {
+        out.push("Cor " + (f.paint_index + 1) + " é " + f.type + ", mas o slot " + s.label + " tem " + s.type + ".");
+      } else if (f.rgb && s.rgb) {
+        var dr = f.rgb[0] - s.rgb[0], dg = f.rgb[1] - s.rgb[1], db = f.rgb[2] - s.rgb[2];
+        if (Math.sqrt(2 * dr * dr + 4 * dg * dg + 3 * db * db) / 3 > 60) {
+          out.push("Cor " + (f.paint_index + 1) + " (" + f.hex + ") vai sair na cor do slot " + s.label + " (" + s.hex + ").");
+        }
+      }
+    });
+    Object.keys(count).forEach(function (k) {
+      if (count[k] > 1) out.push("O slot " + (Number(k) + 1) + " foi escolhido para mais de uma cor.");
+    });
+    return out;
+  }
+
+  function renderPending(pend) {
+    var card = $("pendingCard");
+    if (!pend) { card.style.display = "none"; pendId = null; pendSending = false; return; }
+    card.style.display = "block";
+    if (pendId !== pend.id) {
+      pendId = pend.id;
+      pendMap = (pend.mapping || []).slice();
+      pendSending = false;
+    }
+    $("pendingName").textContent = pend.name || "O arquivo";
+    $("pendingWhere").textContent = pend.printer_name ? "para " + pend.printer_name : "";
+    var slots = pend.slots || [];
+    var fils = pend.filaments || [];
+    var rows = $("pendingRows");
+    if (!fils.length) {
+      rows.innerHTML = '<div class="muted" style="padding:8px 0">Não consegui ler as cores deste G-code. ' +
+        'Ele vai imprimir sem mapa (a impressora decide o slot).</div>';
+    } else {
+      rows.innerHTML = fils.map(function (f, i) {
+        var btns = slots.map(function (s) {
+          var bad = !s.loaded || family(s.type) !== family(f.type);
+          var sel = pendMap[i] === s.index;
+          return '<button type="button" class="slotbtn' + (sel ? " sel" : "") + (bad ? " bad" : "") +
+                 '" data-f="' + i + '" data-s="' + s.index + '" title="' + esc(s.loaded ? s.type : "vazio") + '">' +
+                 '<i class="sw sm" style="background:' + (s.hex || "transparent") + '"></i>' + esc(s.label) +
+                 '<span class="muted" style="font-size:10.5px">' + esc(s.loaded ? s.type : "vazio") + '</span></button>';
+        }).join("");
+        btns += '<button type="button" class="slotbtn' + (pendMap[i] === -1 ? " sel" : "") + '" data-f="' + i +
+                '" data-s="-1" title="Carretel externo, sem ACE">Externo</button>';
+        return '<div class="maprow"><i class="sw" style="background:' + esc(f.hex) + '"></i>' +
+               '<div class="mapfil"><b>Cor ' + (f.paint_index + 1) + ' · ' + esc(f.type) + '</b>' +
+               '<span>' + esc(f.hex) + (f.grams ? ' · ' + f.grams + ' g' : '') + '</span></div>' +
+               '<span class="arrow">→</span><div class="slotpick">' + btns + '</div></div>';
+      }).join("");
+      Array.prototype.forEach.call(rows.querySelectorAll(".slotbtn"), function (b) {
+        b.onclick = function () {
+          pendMap[Number(b.getAttribute("data-f"))] = Number(b.getAttribute("data-s"));
+          renderPending(pend);
+          renderAce(slots, pend);
+        };
+      });
+    }
+    var pg = fils.reduce(function (a, f) { return a + (f.grams || 0); }, 0);
+    var pc = costOf(pg, pend.seconds || null, 1);
+    var pl = $("pendingCost");
+    if (pc) {
+      pl.style.display = "flex";
+      pl.innerHTML = '<span>' + (Math.round(pg * 10) / 10) + ' g</span><span>Custo bruto <b class="money">' + money(pc.gross) +
+        '</b></span><span>Preço sugerido <b class="money price">' + money(pc.price) + '</b></span><span class="muted" style="margin-left:auto">' +
+        esc(costTitle(pc)) + '</span>';
+    } else { pl.style.display = "none"; }
+    var warns = fils.length ? pendWarnings(pend) : [];
+    if (!pend.same_printer) {
+      warns.unshift("A impressora selecionada agora não é a que recebeu o arquivo (" + (pend.printer_name || "?") + ").");
+    }
+    var wb = $("pendingWarn");
+    wb.style.display = warns.length ? "block" : "none";
+    wb.innerHTML = warns.map(esc).join("<br>");
+    var busy = lastStatus && (lastStatus.printing || (lastStatus.job && lastStatus.job.active));
+    $("pendingGo").disabled = pendSending || !pend.same_printer || !!busy;
+    $("pendingGo").textContent = pendSending ? "Enviando…" : (busy ? "Impressora ocupada" : "Imprimir");
+  }
+
+  function fmtEnd(epoch) {
+    if (!epoch) return "—";
+    var d = new Date(epoch * 1000), now = new Date();
+    var hm = (d.getHours() < 10 ? "0" : "") + d.getHours() + ":" + (d.getMinutes() < 10 ? "0" : "") + d.getMinutes();
+    var day0 = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
+    var diff = Math.floor((d.getTime() - day0) / 86400000);
+    if (diff <= 0) return hm;
+    if (diff === 1) return "amanhã " + hm;
+    var dias = ["dom", "seg", "ter", "qua", "qui", "sex", "sáb"];
+    return dias[d.getDay()] + " " + hm;
+  }
+  var printersCache = [], printersAt = 0, drawnCurrent = null;
+  function renderPrinters(d) {
+    var list = $("pickerList");
+    if (d.error) {
+      if (!printersCache.length) list.innerHTML = '<div class="muted">' + esc(d.error) + "</div>";
+      return;
+    }
+    var items = d.items;
+    if (typeof items === "string") { try { items = JSON.parse(items); } catch (e) { items = []; } }
+    if (!Array.isArray(items)) items = [];
+    printersCache = items;
+    printersAt = Date.now();
+    drawPrinters();
+  }
+  function drawPrinters() {
+    var list = $("pickerList");
+    var items = printersCache;
+    if (!items.length) { list.innerHTML = '<div class="muted">Nenhuma impressora FDM nesta conta Anycubic.</div>'; return; }
+    var currentId = lastStatus && lastStatus.printer ? lastStatus.printer.id : null;
+    list.innerHTML = "";
+    items.forEach(function (p) {
+      var job = p.job || null;
+      var card = document.createElement("div");
+      card.setAttribute("role", "button");
+      card.tabIndex = 0;
+      card.className = "pcard" + (currentId && p.id === currentId ? " current" : "");
+      var chip = !p.online ? '<span class="badge off">Offline</span>'
+        : (job && job.paused ? '<span class="badge heat">Pausada</span>'
+        : (job || p.printing ? '<span class="badge heat">Imprimindo</span>' : '<span class="badge ok">Livre</span>'));
+      var dots = (p.slots || []).map(function (s) {
+        return '<i title="Slot ' + esc(s.label) + ': ' + esc(s.loaded ? s.type : "vazio") + '" style="background:' +
+               (s.loaded ? s.hex : "transparent") + '"></i>';
+      }).join("");
+      var body;
+      if (job) {
+        var pct = (job.progress === null || job.progress === undefined) ? 0 : Math.max(0, Math.min(100, job.progress));
+        body = '<div class="job"><div class="jf" title="' + esc(job.file) + '">' + esc(job.file || "Impressão") + '</div>' +
+          '<div class="bar"><div style="width:' + pct + '%"></div></div>' +
+          '<div class="end">termina <b>' + fmtEnd(job.ends_at) + '</b><span class="muted">' +
+          (job.remaining !== null && job.remaining !== undefined ? "em " + (duration(job.remaining) || "—") : "") +
+          '</span><span class="pc">' + Math.round(pct) + '%</span></div></div>';
+      } else {
+        body = '<div class="idle">' + (p.online ? "Pronta para imprimir" : "Sem conexão com a nuvem") + '</div>';
+      }
+      card.innerHTML = '<div class="top"><div class="ic">🖨️</div><div style="min-width:0;flex:1">' +
+        '<div class="nm">' + esc(p.name || "Impressora") + '</div><div class="md">' + esc(p.model || "") + '</div></div>' +
+        chip + '</div>' + body + (dots ? '<div class="dots">' + dots + '</div>' : "");
+      var nq = nextQueuedFor(p.id);
+      var free = p.online && !job && !p.printing;
+      if (nq) {
+        var rel = document.createElement("div");
+        rel.className = "release";
+        rel.innerHTML = '<div class="nextq">Próxima da fila: ' + esc(nq.name) + '</div>';
+        var rb = document.createElement("button");
+        rb.type = "button";
+        rb.className = free ? "primary" : "";
+        rb.disabled = !free;
+        rb.textContent = free ? "Mesa limpa · liberar próxima" : "Libera quando terminar";
+        rb.onclick = function (ev) {
+          ev.stopPropagation();
+          rb.disabled = true;
+          rb.textContent = "Liberando…";
+          B.postMessage({ type: "queue_release", printer_id: p.id });
+        };
+        rel.appendChild(rb);
+        card.appendChild(rel);
+      }
+      card.onclick = function () {
+        if (currentId && p.id === currentId) return;
+        camStop(true);
+        $("camPlaceholder").textContent = "Câmera desligada. Clique em Ligar para ver a " + (p.name || "impressora") + ".";
+        showNotice("Trocando para " + (p.name || "a impressora") + "…", false);
+        B.postMessage({ type: "pick_printer", id: p.id });
+      };
+      list.appendChild(card);
+    });
+  }
+  function refreshPrinters() { B.postMessage({ type: "select_printer" }); }
+
+  function renderRing(progress) {
+    var arc = $("ringArc");
+    if (!arc) return;
+    var pct = (progress === null || progress === undefined) ? 0 : Math.max(0, Math.min(100, Number(progress)));
+    arc.setAttribute("stroke-dashoffset", String(301.6 * (1 - pct / 100)));
+  }
+
+  $("pendingGo").onclick = function () {
+    if (!pendId || pendSending) return;
+    pendSending = true;
+    $("pendingGo").disabled = true;
+    $("pendingGo").textContent = "Enviando…";
+    showNotice("Iniciando a impressão com as cores escolhidas…", false);
+    B.postMessage({ type: "pending_confirm", id: pendId, mapping: pendMap });
+  };
+  $("pendingCancel").onclick = function () {
+    if (!pendId) return;
+    B.postMessage({ type: "pending_cancel" });
+  };
+
+  // ---- Maker Vita: library ("banco") and queue ------------------------------
+  var lastQueueSig = null;
+  var libItems = [], libVersion = -1, libCat = "", libOpen = null, libEdit = null, libDel = null;
+  var queueCache = [];
+
+  function fmtSecs(sec) {
+    if (sec === null || sec === undefined) return "—";
+    return duration(sec / 60) || "—";
+  }
+  function libById(id) {
+    for (var i = 0; i < libItems.length; i++) { if (libItems[i].id === id) return libItems[i]; }
+    return null;
+  }
+  function printerName(id) {
+    for (var i = 0; i < printersCache.length; i++) { if (String(printersCache[i].id) === String(id)) return printersCache[i].name; }
+    return null;
+  }
+  function targetOptions(sel) {
+    var opts = '<option value="auto"' + (sel === "auto" ? " selected" : "") + '>Qualquer livre</option>';
+    printersCache.forEach(function (p) {
+      opts += '<option value="' + esc(p.id) + '"' + (String(sel) === String(p.id) ? " selected" : "") + '>' + esc(p.name) + '</option>';
+    });
+    return opts;
+  }
+  function dotsHtml(colors) {
+    return '<span class="ldots">' + (colors || []).map(function (c) { return '<i style="background:' + esc(c) + '"></i>'; }).join("") + '</span>';
+  }
+
+  function perPieceHtml(objs) {
+    if (!objs || !objs.length) return "";
+    var pieces = objs.reduce(function (a, o) { return a + o.count; }, 0);
+    if (pieces < 2) return "";
+    if (objs.length === 1) {
+      var c = costOf(objs[0].grams, objs[0].seconds, 1);
+      return c ? '<span title="Por peça">· ' + pieces + ' pç · ' + money(c.price) + ' cada</span>' : "";
+    }
+    return '<span>· ' + pieces + ' peças</span>';
+  }
+  function renderLibrary() {
+    var grid = $("libGrid");
+    var q = ($("libSearch").value || "").toLowerCase().trim();
+    var cats = {};
+    libItems.forEach(function (it) { if (it.category) cats[it.category] = (cats[it.category] || 0) + 1; });
+    var catNames = Object.keys(cats).sort();
+    $("libCats").innerHTML = catNames.length ? ['<button type="button" class="chip-btn' + (libCat ? "" : " sel") + '" data-cat="">Todas</button>']
+      .concat(catNames.map(function (c) {
+        return '<button type="button" class="chip-btn' + (libCat === c ? " sel" : "") + '" data-cat="' + esc(c) + '">' + esc(c) + ' · ' + cats[c] + '</button>';
+      })).join("") : "";
+    Array.prototype.forEach.call($("libCats").querySelectorAll(".chip-btn"), function (b) {
+      b.onclick = function () { libCat = b.getAttribute("data-cat"); renderLibrary(); };
+    });
+    $("libCount").textContent = libItems.length ? libItems.length + (libItems.length === 1 ? " peça" : " peças") : "";
+    var shown = libItems.filter(function (it) {
+      if (libCat && it.category !== libCat) return false;
+      return !q || String(it.name || "").toLowerCase().indexOf(q) >= 0 || String(it.category || "").toLowerCase().indexOf(q) >= 0;
+    });
+    if (!libItems.length) return;
+    if (!shown.length) { grid.innerHTML = '<div class="muted">Nada encontrado.</div>'; return; }
+    var cur = lastStatus && lastStatus.printer ? lastStatus.printer : {};
+    grid.innerHTML = shown.map(function (it) {
+      var colors = (it.filaments || []).map(function (f) { return f.hex; });
+      var html = '<div class="lcard"><div class="lthumb">' + (it.thumb ? '<img src="' + esc(it.thumb) + '" alt="">' : "🧩") + '</div><div class="lbody">';
+      if (libEdit === it.id) {
+        html += '<div class="lform"><input type="text" id="edName" value="' + esc(it.name) + '" placeholder="Nome">' +
+          '<input type="text" id="edCat" value="' + esc(it.category || "") + '" placeholder="Categoria" list="catList">' +
+          '<button type="button" class="primary" data-act="save" data-id="' + it.id + '">Salvar</button>' +
+          '<button type="button" data-act="cancel">Cancelar</button></div>';
+      } else {
+        html += '<div class="lname" title="' + esc(it.name) + '">' + esc(it.name) + '</div>';
+      }
+      html += '<div class="lmeta"><span>⏱ ' + fmtSecs(it.seconds) + '</span><span>' + (it.grams ? it.grams + " g" : "") + '</span>' +
+        dotsHtml(colors) + (it.category ? '<span class="ltag">' + esc(it.category) + '</span>' : "") +
+        (it.prints ? '<span>' + it.prints + '× impressa</span>' : "") + '</div>' +
+        (costOf(it.grams, it.seconds) ? '<div class="lmeta">' + costHtml(it.grams, it.seconds, 1) + perPieceHtml(it.objects) + '</div>' : "");
+      if (libOpen === it.id) {
+        html += '<div class="lform"><select id="qTarget">' + targetOptions("auto") + '</select>' +
+          '<input type="number" id="qCopies" min="1" max="99" value="1" title="Cópias">' +
+          '<button type="button" class="primary" data-act="queue-add" data-id="' + it.id + '">Adicionar</button>' +
+          '<button type="button" data-act="cancel">✕</button></div>';
+      } else if (libDel === it.id) {
+        html += '<div class="lform"><span class="muted">Tirar do banco? (fica na nuvem)</span>' +
+          '<button type="button" class="danger" data-act="del-yes" data-id="' + it.id + '">Remover</button>' +
+          '<button type="button" data-act="cancel">Não</button></div>';
+      } else {
+        html += '<div class="lactions"><button type="button" class="primary" data-act="print" data-id="' + it.id + '" title="Imprimir em ' + esc(cur.name || "") + '">Imprimir' + (cur.name ? " na " + esc(cur.name) : "") + '</button>' +
+          '<button type="button" data-act="queue" data-id="' + it.id + '">+ Fila</button>' +
+          '<button type="button" data-act="edit" data-id="' + it.id + '" title="Renomear / categoria">✎</button>' +
+          '<button type="button" data-act="del" data-id="' + it.id + '" title="Remover do banco">🗑</button></div>';
+      }
+      return html + '</div></div>';
+    }).join("") + '<datalist id="catList">' + catNames.map(function (c) { return '<option value="' + esc(c) + '">'; }).join("") + '</datalist>';
+    Array.prototype.forEach.call(grid.querySelectorAll("button[data-act]"), function (b) {
+      b.onclick = function () {
+        var act = b.getAttribute("data-act"), id = b.getAttribute("data-id");
+        if (act === "print") {
+          B.postMessage({ type: "lib_print", id: id, printer_id: cur.id || null });
+          showNotice("Preparando a impressão…", false);
+        } else if (act === "queue") { libOpen = id; libEdit = libDel = null; renderLibrary(); }
+        else if (act === "queue-add") {
+          B.postMessage({ type: "lib_queue", id: id, target: $("qTarget").value, copies: Number($("qCopies").value) || 1 });
+          libOpen = null; renderLibrary();
+        } else if (act === "edit") { libEdit = id; libOpen = libDel = null; renderLibrary(); }
+        else if (act === "save") {
+          B.postMessage({ type: "lib_update", id: id, name: $("edName").value, category: $("edCat").value });
+          libEdit = null;
+        } else if (act === "del") { libDel = id; libOpen = libEdit = null; renderLibrary(); }
+        else if (act === "del-yes") { B.postMessage({ type: "lib_delete", id: id }); libDel = null; }
+        else { libOpen = libEdit = libDel = null; renderLibrary(); }
+      };
+    });
+  }
+
+  function queueEta() {
+    // Simulate the queue on the known printers: each job starts when its
+    // printer frees up (or the earliest free one for "auto").
+    var avail = {}, now = Date.now() / 1000, out = [];
+    printersCache.forEach(function (p) {
+      if (!p.online) return;
+      avail[p.id] = (p.job && p.job.ends_at) ? Math.max(now, p.job.ends_at) : now;
+    });
+    queueCache.forEach(function (job) {
+      var target = job.target, pid = null;
+      if (target === "auto") {
+        Object.keys(avail).forEach(function (k) { if (pid === null || avail[k] < avail[pid]) pid = k; });
+      } else if (avail[target] !== undefined) { pid = target; }
+      if (pid === null || !job.seconds) { out.push(null); return; }
+      var end = avail[pid] + job.seconds * (job.copies || 1);
+      avail[pid] = end;
+      out.push({ end: end, printer: pid });
+    });
+    return out;
+  }
+
+  function renderQueue() {
+    var list = $("queueList");
+    var etas = queueEta();
+    var total = queueCache.reduce(function (a, j) { return a + (j.seconds || 0) * (j.copies || 1); }, 0);
+    $("queueSummary").textContent = queueCache.length
+      ? queueCache.length + (queueCache.length === 1 ? " item" : " itens") + (total ? " · " + fmtSecs(total) + " de impressão" : "") + queueMoney()
+      : "";
+    if (!queueCache.length) { list.innerHTML = '<div class="muted">Fila vazia. Use “+ Fila” numa peça do banco.</div>'; return; }
+    list.innerHTML = queueCache.map(function (job, i) {
+      var it = libById(job.item_id) || {};
+      var eta = etas[i];
+      return '<div class="qrow"><span class="qpos">' + (i + 1) + '</span>' +
+        '<div class="qthumb">' + (it.thumb ? '<img src="' + esc(it.thumb) + '" alt="">' : "🧩") + '</div>' +
+        '<div style="min-width:0"><div class="qname" title="' + esc(job.name) + '">' + esc(job.name) + '</div>' +
+        '<div class="qsub"><span>⏱ ' + fmtSecs(job.seconds) + '</span>' + dotsHtml(job.colors) +
+        (eta ? '<span>termina ≈ <b>' + fmtEnd(eta.end) + '</b>' + (job.target === "auto" && printerName(eta.printer) ? " na " + esc(printerName(eta.printer)) : "") + '</span>' : "") +
+        costHtml(job.grams, job.seconds, job.copies) +
+        '</div></div>' +
+        '<select data-q="target" data-id="' + job.id + '">' + targetOptions(job.target) + '</select>' +
+        '<span class="qcopies"><button type="button" data-q="minus" data-id="' + job.id + '">−</button><b>' + job.copies + '×</b>' +
+        '<button type="button" data-q="plus" data-id="' + job.id + '">+</button></span>' +
+        '<span class="qbtns"><button type="button" data-q="up" data-id="' + job.id + '" title="Subir">↑</button>' +
+        '<button type="button" data-q="down" data-id="' + job.id + '" title="Descer">↓</button>' +
+        '<button type="button" class="danger" data-q="rm" data-id="' + job.id + '" title="Tirar da fila">✕</button></span></div>';
+    }).join("");
+    Array.prototype.forEach.call(list.querySelectorAll("[data-q]"), function (el) {
+      var id = el.getAttribute("data-id"), q = el.getAttribute("data-q");
+      var job = null;
+      queueCache.forEach(function (j) { if (j.id === id) job = j; });
+      if (q === "target") {
+        el.onchange = function () { B.postMessage({ type: "queue_set", id: id, target: el.value }); };
+        return;
+      }
+      el.onclick = function () {
+        if (q === "minus" && job && job.copies > 1) B.postMessage({ type: "queue_set", id: id, copies: job.copies - 1 });
+        else if (q === "plus" && job) B.postMessage({ type: "queue_set", id: id, copies: job.copies + 1 });
+        else if (q === "up") B.postMessage({ type: "queue_move", id: id, delta: -1 });
+        else if (q === "down") B.postMessage({ type: "queue_move", id: id, delta: 1 });
+        else if (q === "rm") B.postMessage({ type: "queue_remove", id: id });
+      };
+    });
+  }
+
+  function queueMoney() {
+    var g = 0, p = 0, any = false;
+    queueCache.forEach(function (j) {
+      var c = costOf(j.grams, j.seconds, j.copies);
+      if (c) { any = true; g += c.gross; p += c.price; }
+    });
+    return any ? " · custo " + money(g) + " · venda " + money(p) : "";
+  }
+  function nextQueuedFor(pid) {
+    for (var i = 0; i < queueCache.length; i++) {
+      var t = queueCache[i].target;
+      if (t === "auto" || String(t) === String(pid)) return queueCache[i];
+    }
+    return null;
+  }
+
+  $("libSearch").oninput = function () { renderLibrary(); };
+
+  // ---- Maker Vita: calculadora de custos ----------------------------------
+  var costCfg = null, costSig = null;
+  function money(v) {
+    if (v === null || v === undefined || isNaN(v)) return "—";
+    var cur = (costCfg && costCfg.currency) || "R$";
+    return cur + " " + Number(v).toFixed(2).replace(".", ",");
+  }
+  function costOf(grams, seconds, copies) {
+    if (!costCfg || !grams) return null;
+    var n = copies || 1, h = (seconds || 0) / 3600;
+    var material = grams / 1000 * costCfg.price_per_kg;
+    var energy = h * costCfg.power_w / 1000 * costCfg.kwh_price;
+    var deprec = h * costCfg.deprec_per_hour;
+    var base = material + energy + deprec;
+    var failure = base * costCfg.failure_pct / 100;
+    var gross = base + failure;
+    return { material: material * n, energy: energy * n, deprec: deprec * n, failure: failure * n,
+             gross: gross * n, price: gross * costCfg.markup * n };
+  }
+  function costTitle(c) {
+    return "Filamento " + money(c.material) + " · energia " + money(c.energy) + " · depreciação " + money(c.deprec) +
+      " · falha " + money(c.failure) + " = custo " + money(c.gross) + " × " + costCfg.markup + " = " + money(c.price);
+  }
+  function costHtml(grams, seconds, copies) {
+    var c = costOf(grams, seconds, copies);
+    if (!c) return "";
+    return '<span title="' + esc(costTitle(c)) + '"><span class="money">' + money(c.gross) + '</span> → <span class="money price">' + money(c.price) + '</span></span>';
+  }
+  var COST_KEYS = ["price_per_kg", "failure_pct", "markup", "deprec_per_hour", "power_w", "kwh_price"];
+  function renderCosts() {
+    if (!costCfg) return;
+    $("costSummary").innerHTML =
+      '<span class="k">Filamento</span><span>' + money(costCfg.price_per_kg) + '/kg · falha ' + costCfg.failure_pct + '% · markup ' + costCfg.markup + '×</span>' +
+      '<span class="k">Energia</span><span>' + (costCfg.power_w && costCfg.kwh_price ? costCfg.power_w + " W × " + money(costCfg.kwh_price) + "/kWh" : "não conta") + '</span>' +
+      '<span class="k">Depreciação</span><span>' + (costCfg.deprec_per_hour ? money(costCfg.deprec_per_hour) + "/h" : "não conta") + '</span>';
+    var ex = costOf(100, 3 * 3600, 1);
+    $("costExample").textContent = ex ? "100 g / 3 h = custo " + money(ex.gross) + " · preço " + money(ex.price) : "";
+  }
+  function fillCostForm() {
+    COST_KEYS.forEach(function (k) { $("c_" + k).value = costCfg ? costCfg[k] : ""; });
+  }
+  $("costToggle").onclick = function () {
+    var f = $("costForm");
+    if (f.style.display === "none") { fillCostForm(); f.style.display = "block"; } else { f.style.display = "none"; }
+  };
+  $("costCancel").onclick = function () { $("costForm").style.display = "none"; };
+  $("costSave").onclick = function () {
+    var values = {};
+    COST_KEYS.forEach(function (k) { values[k] = $("c_" + k).value; });
+    B.postMessage({ type: "cost_set", values: values });
+    $("costForm").style.display = "none";
+  };
+
+  var slThumbSig = null;
+  function renderSlice(sl) {
+    var card = $("sliceCard");
+    if (!sl || (!sl.path && !sl.slicing)) { card.style.display = "none"; return; }
+    card.style.display = "block";
+    $("slBusy").style.display = sl.slicing ? "inline-flex" : "none";
+    if (!sl.path) { $("slName").textContent = "Fatiando…"; return; }
+    $("slName").textContent = (sl.name || "Projeto") + (sl.plate ? " · placa " + sl.plate : "");
+    if (sl.thumb !== slThumbSig) {
+      slThumbSig = sl.thumb;
+      $("slThumb").innerHTML = sl.thumb ? '<img src="' + esc(sl.thumb) + '" alt="">' : "🧩";
+    }
+    var colors = (sl.filaments || []).map(function (f) { return f.hex; });
+    $("slMeta").innerHTML = '<span>⏱ ' + fmtSecs(sl.seconds) + '</span><span>' + (sl.grams ? sl.grams + " g" : "—") + '</span>' +
+      dotsHtml(colors) + (sl.filaments && sl.filaments.length > 1 ? '<span>' + sl.filaments.length + ' cores</span>' : "") +
+      '<span class="muted">' + (sl.ts ? "às " + fmtEnd(sl.ts) : "") + '</span>';
+    var c = costOf(sl.grams, sl.seconds, 1);
+    $("slGross").textContent = c ? money(c.gross) : "—";
+    $("slPrice").textContent = c ? money(c.price) : "—";
+    $("slBreak").textContent = c ? "Mesa inteira: " + costTitle(c) : (costCfg ? "Sem gramas no G-code." : "");
+    renderObjects($("slObjects"), sl.objects || []);
+  }
+  function objectsHtml(objs) {
+    if (!objs || !objs.length || !costCfg) return "";
+    var pieces = objs.reduce(function (a, o) { return a + o.count; }, 0);
+    var html = "";
+    if (objs.length === 1 && objs[0].count > 1) {
+      var o = objs[0], c = costOf(o.grams, o.seconds, 1);
+      html += '<div class="perpiece"><span><b>' + o.count + '</b> peças iguais</span><span>' + o.grams + ' g cada</span>' +
+        '<span>Custo por peça <b class="money">' + money(c.gross) + '</b></span><span>Preço por peça <b class="money price">' +
+        money(c.price) + '</b></span></div>';
+      return html;
+    }
+    html += '<table class="objtable"><tr><th>Peça (' + pieces + ' na mesa)</th><th>Qtd</th><th>g cada</th><th>Custo cada</th><th>Preço cada</th><th>Preço total</th></tr>';
+    objs.forEach(function (o) {
+      var c = costOf(o.grams, o.seconds, 1);
+      html += '<tr><td class="nm" title="' + esc(o.name) + '">' + esc(o.name) + '</td><td>' + o.count + '×</td><td>' + o.grams +
+        '</td><td class="money">' + money(c.gross) + '</td><td class="money price">' + money(c.price) + '</td><td>' + money(c.price * o.count) + '</td></tr>';
+    });
+    return html + '</table>';
+  }
+  function renderObjects(box, objs) {
+    var html = objectsHtml(objs);
+    box.style.display = html ? "block" : "none";
+    if (box.getAttribute("data-sig") !== html) { box.setAttribute("data-sig", html); box.innerHTML = html; }
+  }
+
   function render(d) {
     if (typeof d === "string") {
       try { d = JSON.parse(d); } catch (e) { return; }
     }
+    if (d && d.type === "library") {
+      libItems = Array.isArray(d.items) ? d.items : [];
+      libVersion = d.version;
+      renderLibrary();
+      renderQueue();
+      return;
+    }
+    if (d && d.type === "printers_refresh") { refreshPrinters(); return; }
     if (d && d.type === "printers") {
-      if (d.closed) { $("picker").style.display = "none"; return; }
+      if (d.closed) { refreshPrinters(); return; }
       renderPrinters(d);
       return;
     }
@@ -5936,23 +7767,23 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     updateCameraControls();
 
     var printer = d.printer || {};
-    $("printerName").textContent = printer.name || "No printer selected";
+    $("printerName").textContent = printer.name || "Nenhuma impressora";
     var modelText = printer.model || "";
-    if (printer.name && !printer.online) modelText += (modelText ? " · " : "") + "offline on Anycubic Cloud";
+    if (printer.name && !printer.online) modelText += (modelText ? " · " : "") + "offline na nuvem";
     set("printerModel", modelText);
 
     var badge = $("conn");
     var mqtt = d.mqtt || {};
     var hasData = mqtt.last_message !== null && mqtt.last_message !== undefined;
-    if (mqtt.error) { badge.textContent = "Error"; badge.className = "badge err"; }
-    else if (mqtt.connected && hasData && !mqtt.stale) { badge.textContent = "Live"; badge.className = "badge ok"; }
-    else if (mqtt.connected && hasData) { badge.textContent = "Stale"; badge.className = "badge off"; }
-    else if (mqtt.connected) { badge.textContent = "Waiting for data"; badge.className = "badge off"; }
-    else if (d.monitoring) { badge.textContent = "Connecting…"; badge.className = "badge off"; }
-    else { badge.textContent = "Not monitoring"; badge.className = "badge off"; }
+    if (mqtt.error) { badge.textContent = "Erro"; badge.className = "badge err"; }
+    else if (mqtt.connected && hasData && !mqtt.stale) { badge.textContent = "Ao vivo"; badge.className = "badge ok"; }
+    else if (mqtt.connected && hasData) { badge.textContent = "Desatualizado"; badge.className = "badge off"; }
+    else if (mqtt.connected) { badge.textContent = "Aguardando dados"; badge.className = "badge off"; }
+    else if (d.monitoring) { badge.textContent = "Conectando…"; badge.className = "badge off"; }
+    else { badge.textContent = "Sem monitorar"; badge.className = "badge off"; }
 
-    if (d.login) $("loginState").textContent = "Signed in as " + (d.email || "Anycubic account");
-    else $("loginState").textContent = "Not signed in";
+    if (d.login) $("loginState").textContent = d.email || "Conta Anycubic";
+    else $("loginState").textContent = "Sem login";
     $("signinBlock").style.display = d.login ? "none" : "block";
 
     var temps = d.temps || {};
@@ -5962,7 +7793,10 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     set("bedTarget", temps.bed_target);
 
     var p = d.print || {};
-    set("printState", p.state);
+    var stMap = { printing: "imprimindo", paused: "pausada", pausing: "pausando", idle: "livre", free: "livre",
+      finished: "concluída", complete: "concluída", stopped: "parada", heating: "aquecendo", preparing: "preparando",
+      downloading: "baixando", leveling: "nivelando", busy: "ocupada", resuming: "retomando", error: "erro" };
+    set("printState", p.state ? (stMap[String(p.state).toLowerCase()] || p.state) : null);
     var layerText = p.layer;
     if (p.layer !== null && p.layer !== undefined && p.total_layers) {
       layerText = (p.layer_estimated ? "~" : "") + p.layer + " / " + p.total_layers;
@@ -5980,6 +7814,41 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     $("remaining").title = p.remaining_estimated
       ? "Estimated from the printer's elapsed print time and progress."
       : "";
+    if (d.costs) {
+      var cs = JSON.stringify(d.costs);
+      if (cs !== costSig) {
+        costSig = cs; costCfg = d.costs; renderCosts();
+        lastQueueSig = null; renderLibrary();
+      }
+    }
+    renderSlice(d.last_slice);
+    queueCache = Array.isArray(d.queue) ? d.queue : [];
+    if (d.library_version !== undefined && d.library_version !== libVersion) {
+      libVersion = d.library_version;
+      B.postMessage({ type: "library_get" });
+    }
+    var qsig = JSON.stringify(queueCache);
+    if (qsig !== lastQueueSig) { lastQueueSig = qsig; renderQueue(); if (printersCache.length) drawPrinters(); }
+    renderRing(p.progress);
+    var fin = $("finishBox");
+    var active = (d.printing || (d.job && d.job.active)) && p.remaining !== null && p.remaining !== undefined;
+    if (active) {
+      fin.style.display = "flex";
+      $("finishAt").textContent = fmtEnd(Date.now() / 1000 + p.remaining * 60);
+      $("finishIn").textContent = "em " + (duration(p.remaining) || "—");
+    } else {
+      fin.style.display = "none";
+    }
+    var curId = printer.id || null;
+    if (curId !== drawnCurrent) {
+      if (drawnCurrent !== null && camState !== "idle") {
+        camStop(true);
+        $("camPlaceholder").textContent = "Câmera desligada. Clique em Ligar para ver a " + (printer.name || "impressora") + ".";
+      }
+      drawnCurrent = curId; if (printersCache.length) drawPrinters(); renderLibrary(); }
+    renderAce(d.ace, d.pending);
+    if (d.notice_error && pendSending) pendSending = false;
+    renderPending(d.pending);
     $("bar").style.width = (p.progress === null || p.progress === undefined) ? "0%" :
       Math.max(0, Math.min(100, p.progress)) + "%";
 
@@ -5992,19 +7861,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
 
     $("raw").textContent = d.raw && Object.keys(d.raw).length
       ? Object.keys(d.raw).map(function (k) { return "// " + k + "\\n" + d.raw[k]; }).join("\\n\\n")
-      : "No MQTT data yet.";
+      : "Ainda sem dados MQTT.";
 
     var autoNote = $("autoNote");
     autoNote.style.display = (printer.name && !d.monitoring) ? "block" : "none";
   }
   B.onMessage(render);
-  $("btnSelect").onclick = function () {
-    var box = $("picker");
-    box.style.display = "block";
-    $("pickerList").innerHTML = '<div class="muted">Loading printers…</div>';
-    B.postMessage({ type: "select_printer" });
-  };
-  $("pickerClose").onclick = function () { $("picker").style.display = "none"; };
+  $("btnSelect").onclick = refreshPrinters;
+  $("pickerClose").onclick = function () {};
 
   $("btnBridgeCopy").onclick = copyBridgeKey;
   $("bridgeKey").onclick = function () {
@@ -6016,7 +7880,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   };
 
   $("btnRefreshFiles").onclick = function () {
-    $("watchHint").textContent = "Scanning the watch folder…";
+    $("watchHint").textContent = "Lendo a pasta…";
     $("watchHint").style.color = "";
     $("btnRefreshFiles").disabled = true;
     B.postMessage({ type: "refresh_files" });
@@ -6034,7 +7898,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     var path = pending.path;
     var name = pending.name;
     hideConfirm();
-    showNotice("Uploading " + name + " and starting the print…", false);
+    showNotice("Enviando " + name + " para a nuvem…", false);
     B.postMessage({ type: "upload", path: path, start: true });
   };
 
@@ -6046,7 +7910,7 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     if (!pendingControl) return;
     var action = pendingControl;
     hideControlConfirm();
-    var label = action === "stop" ? "Stopping" : action === "pause" ? "Pausing" : "Resuming";
+    var label = action === "stop" ? "Parando" : action === "pause" ? "Pausando" : "Retomando";
     showNotice(label + " the print…", false);
     B.postMessage({ type: action + "_print", confirm: true });
   };
@@ -6065,6 +7929,11 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   function poll() { B.postMessage({ type: "poll" }); }
   poll();
   setInterval(poll, 2000);
+  refreshPrinters();
+  setInterval(refreshPrinters, 30000);
+  setInterval(function () {
+    if (printersAt) $("pickerAge").textContent = "atualizado há " + Math.round((Date.now() - printersAt) / 1000) + "s";
+  }, 5000);
 })();
 </script>
 </body>
@@ -6263,15 +8132,54 @@ LOGIN_DIALOG_HTML = """<!DOCTYPE html>
 # Printer selection flow (shared by the dashboard picker and the script)
 # ============================================================================
 
+def _printer_job_summary(projects, printer_id):
+    """Progress, remaining minutes and finish time of a printer's active job."""
+    project = find_active_project(projects, printer_id)
+    if not project:
+        return None
+    settings = _project_settings(project)
+    remaining = _as_float(settings.get("remain_time"))
+    if remaining is None:
+        remaining = _as_float(project.get("remain_time"))
+    progress = _as_float(settings.get("progress"))
+    if progress is None:
+        progress = _as_float(project.get("progress"))
+    stamp = _as_float(settings.get("timestamp"))
+    base = stamp / 1000.0 if stamp and stamp > 1e12 else _now()
+    ends_at = base + remaining * 60.0 if remaining is not None else None
+    if ends_at is not None and ends_at < _now():
+        ends_at = _now()
+    name = project.get("gcode_name") or settings.get("filename") or ""
+    return {
+        "file": re.sub(r"\.gcode$", "", str(name), flags=re.IGNORECASE),
+        "progress": progress,
+        "remaining": remaining,
+        "ends_at": ends_at,
+        "paused": _project_paused(project),
+    }
+
+
 def list_printers():
     """The account's FDM printers as small, page-safe dicts."""
     out = []
+    try:
+        projects = get_projects(limit=20)
+    except Exception:
+        projects = []
     for printer in get_printers():
         out.append({
             "id": printer.get("id"),
             "name": printer.get("name") or "Printer",
             "model": printer.get("model") or str(printer.get("machine_type") or ""),
             "online": printer.get("device_status") == 1,
+            # getPrinters snapshot: 2 = busy (may lag a little behind MQTT).
+            "printing": printer.get("is_printing") == 2,
+            "job": _printer_job_summary(projects, printer.get("id")),
+            "slots": [
+                {"label": slot["label"], "hex": slot["hex"], "type": slot["type"],
+                 "loaded": slot["loaded"]}
+                for slot in ace_slots(printer)
+            ],
         })
     return out
 
@@ -6407,7 +8315,7 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
     _config_synced = False
 
     def get_name(self):
-        return "Anycubic Cloud"
+        return "KobraDeck"
 
     def get_ui(self):
         return DASHBOARD_HTML
@@ -6493,6 +8401,35 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                 self._post_status()
                 return
             self._control_async(action)
+            return
+
+        if kind == "pending_confirm":
+            self._pending_confirm_async(data.get("id") or "", data.get("mapping") or [])
+            return
+
+        if kind == "library_get":
+            self.post_message({"type": "library", "items": library_items(),
+                               "version": library_version()})
+            return
+
+        if kind in ("lib_print", "lib_queue", "lib_update", "lib_delete",
+                    "queue_remove", "queue_move", "queue_set", "queue_release"):
+            self._library_async(kind, data)
+            return
+
+        if kind == "cost_set":
+            try:
+                cost_update(data.get("values") or {})
+                STATE.set_notice("Custos salvos.")
+            except Exception as exc:
+                STATE.set_notice("Não consegui salvar os custos: %s" % exc, error=True)
+            self._post_status()
+            return
+
+        if kind == "pending_cancel":
+            if cancel_pending():
+                STATE.set_notice("Envio cancelado. O arquivo continua na nuvem da Anycubic.")
+            self._post_status()
             return
 
         if kind in ("webcam_start", "webcam_reconnect"):
@@ -6610,6 +8547,18 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
         page = self
 
         def worker():
+            # Maker Vita fix: the camera belongs to the printer being left.
+            # Close it while STATE.printer still names that printer, so the
+            # stop order reaches it; the new printer's camera starts on Ligar.
+            try:
+                if webcam_active():
+                    webcam_stop()
+            except Exception:
+                pass
+            try:
+                page.post_message({"type": "webcam", "state": "idle"})
+            except Exception:
+                pass
             try:
                 printer = select_printer_by_id(printer_id)
             except Exception as exc:
@@ -6704,37 +8653,30 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                 result = upload_gcode(path, progress)
                 file_id = result["file_id"]
                 if not start:
+                    try:
+                        with open(path, "rb") as fh:
+                            library_add(file_id, result["name"], fh.read())
+                    except Exception:
+                        pass
                     finish(
                         True,
-                        "Uploaded %s to Anycubic Cloud (file #%s)." % (result["name"], file_id),
+                        "%s guardado no banco (arquivo #%s na nuvem)." % (result["name"], file_id),
                         "done", file_id=file_id,
                     )
                     return
 
-                STATE.patch_upload(name=result["name"], phase="start", percent=100, done=False)
                 try:
-                    page.post_message({
-                        "type": "upload", "name": result["name"], "phase": "start",
-                        "percent": 100, "done": False,
-                    })
+                    with open(path, "rb") as fh:
+                        gcode = fh.read()
                 except Exception:
-                    pass
-
-                ok, message = start_print(file_id)
-                if ok:
-                    finish(
-                        True,
-                        "Uploaded %s and started printing (cloud file #%s). %s" % (
-                            result["name"], file_id, message),
-                        "done", file_id=file_id,
-                    )
-                else:
-                    finish(
-                        False,
-                        "Uploaded %s (cloud file #%s), but the print did not start: %s" % (
-                            result["name"], file_id, message),
-                        "error", file_id=file_id,
-                    )
+                    gcode = None
+                queue_pending_print(file_id, result["name"], gcode)
+                finish(
+                    True,
+                    "%s enviado. Confira as cores do ACE abaixo e clique em Imprimir." % (
+                        result["name"]),
+                    "done", file_id=file_id,
+                )
             except UploadError as exc:
                 finish(False, "Could not upload %s: %s" % (name, exc), "error", percent=0)
             except Exception as exc:
@@ -6744,6 +8686,68 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
                     _upload_in_flight = False
 
         threading.Thread(target=worker, name="anycubic-upload", daemon=True).start()
+
+    def _library_async(self, kind, data):
+        """Library and queue actions on a worker thread (some hit the cloud)."""
+        page = self
+
+        def worker():
+            ok, message = True, ""
+            try:
+                if kind == "lib_print":
+                    ok, message = library_print(data.get("id"), data.get("printer_id"))
+                elif kind == "lib_queue":
+                    ok, message = queue_add(data.get("id"), data.get("target") or "auto",
+                                            data.get("copies") or 1)
+                elif kind == "lib_update":
+                    library_update(data.get("id"), data.get("name"), data.get("category"))
+                elif kind == "lib_delete":
+                    if library_delete(data.get("id")):
+                        message = "Peça removida do banco (o arquivo continua na nuvem)."
+                elif kind == "queue_remove":
+                    queue_remove(data.get("id"))
+                elif kind == "queue_move":
+                    queue_move(data.get("id"), data.get("delta") or 0)
+                elif kind == "queue_set":
+                    queue_set(data.get("id"), data.get("target"), data.get("copies"))
+                elif kind == "queue_release":
+                    ok, message = queue_release(data.get("printer_id"))
+            except Exception as exc:
+                ok, message = False, "Não deu certo: %s" % exc
+            if message:
+                STATE.set_notice(message, error=not ok)
+            try:
+                if kind in ("lib_update", "lib_delete"):
+                    page.post_message({"type": "library", "items": library_items(),
+                                       "version": library_version()})
+                page.post_message(build_status())
+                if kind == "queue_release" and ok:
+                    page.post_message({"type": "printers_refresh"})
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, name="anycubic-library", daemon=True).start()
+
+    def _pending_confirm_async(self, pending_id, mapping):
+        """Start the held print with the chosen ACE slots on a worker thread."""
+        page = self
+
+        def worker():
+            try:
+                ok, message = confirm_pending(pending_id, mapping)
+            except Exception as exc:
+                ok, message = False, "Não foi possível iniciar: %s" % exc
+            STATE.set_notice(message, error=not ok)
+            try:
+                refresh_project(force=True)
+            except Exception:
+                pass
+            try:
+                page.post_message(build_status())
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, name="anycubic-pending", daemon=True).start()
 
     def _control_async(self, action):
         """Send a pause/resume/stop order on a worker thread."""
@@ -6915,6 +8919,41 @@ class AnycubicCloudPage(orca.pages.PagesPluginCapabilityBase):
 
     # ---- lifecycle ---------------------------------------------------------
 
+    def on_lifecycle_event(self, event, ctx):
+        """Orca slicing events: recompute the cost card after every slice."""
+        lifecycle = getattr(orca, "LifecycleEvent", None)
+        if lifecycle is None:
+            return
+        try:
+            if event == lifecycle.SliceStarted:
+                with STATE.lock:
+                    if isinstance(STATE.last_slice, dict):
+                        STATE.last_slice = dict(STATE.last_slice, slicing=True)
+                    else:
+                        STATE.last_slice = {"slicing": True}
+                return
+            if event != lifecycle.GCodeExportFinished:
+                return
+            ok_code = getattr(getattr(orca, "LifecycleEvtCode", None), "Ok", None)
+            if ok_code is not None and ctx.code != ok_code:
+                return
+            path = (ctx.msg or "").strip()
+            name = ctx.name or ""
+        except Exception:
+            return
+        if not path.lower().endswith(".gcode"):
+            return
+        page = self
+
+        def worker():
+            try:
+                record_slice(path, name)
+                page.post_message(build_status())
+            except Exception:
+                pass
+
+        threading.Thread(target=worker, name="anycubic-slice", daemon=True).start()
+
     def on_load(self):
         # Re-sync the Config tab with whatever session was cached on disk. Safe here:
         # the signed-out path hands the HTTP call to a worker thread.
@@ -6988,7 +9027,7 @@ class AnycubicLoginScript(orca.script.ScriptPluginCapabilityBase):
     """Plugins dialog -> Run -> paste RS256 token."""
 
     def get_name(self):
-        return "Anycubic Login"
+        return "KobraDeck: login"
 
     def execute(self):
         ui = orca.host.ui
@@ -7050,7 +9089,7 @@ class AnycubicLoginScript(orca.script.ScriptPluginCapabilityBase):
 
 class AnycubicSelectPrinterScript(orca.script.ScriptPluginCapabilityBase):
     def get_name(self):
-        return "Select Printer"
+        return "KobraDeck: escolher impressora"
 
     def execute(self):
         if not STATE.is_logged_in():
@@ -7105,6 +9144,11 @@ class AnycubicCloudPlugin(orca.base):
         fs_read = list(WATCH_PERMISSIONS)
         if log_dir:
             fs_read.extend([log_dir, os.path.join(log_dir, "*")])
+        # The sliced G-code lives in Orca's temp folder; the cost card reads it
+        # when a slice finishes (Maker Vita fork).
+        slice_dir = _orca_slice_dir()
+        if slice_dir:
+            fs_read.extend([slice_dir, os.path.join(slice_dir, "*")])
         try:
             orca.request_permissions(
                 fs_read=fs_read,
@@ -7117,7 +9161,6 @@ class AnycubicCloudPlugin(orca.base):
                 # hosts on every port. The MQTT tuple is kept because earlier
                 # releases already persisted it, so upgrading does not ask again.
                 network_socket=[
-                    "('', 0)",
                     "('mqtt-universe.anycubic.com', 8883)",
                     "('127.0.0.1', 5766)",
                 ],

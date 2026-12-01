@@ -8,3 +8,10 @@ __pycache__/
 dist/__pycache__/
 plugin/__pycache__/
 plugin/tests/__pycache__/
+
+# estado local do plugin (nunca publicar)
+plugin/state.json
+plugin/library.json
+plugin/queue.json
+plugin/costs.json
+plugin/*.tmp
