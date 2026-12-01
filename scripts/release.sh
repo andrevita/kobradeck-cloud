@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Cut a release the safe way: bump, sync dist, test, push, then tag master HEAD.
+# Cut a release the safe way: bump, sync dist, test, push, then tag main HEAD.
 #
 #   scripts/release.sh 0.8.2 "Release notes (markdown)"
 #
 # The release tag must point at a commit that already contains the current
 # .github/workflows/publish-orcacloud.yml. GitHub runs the workflow file from
 # the tagged commit, so tagging an older commit silently uses an older — often
-# broken — workflow. `gh release create --target master` avoids that.
+# broken — workflow. `gh release create --target main` avoids that.
 set -euo pipefail
 
 version="${1:?usage: scripts/release.sh X.Y.Z \"release notes\"}"
@@ -25,8 +25,8 @@ if ! git diff --quiet || ! git diff --cached --quiet; then
 fi
 
 branch="$(git rev-parse --abbrev-ref HEAD)"
-if [ "$branch" != "master" ]; then
-  echo "releases are cut from master (currently on $branch)" >&2
+if [ "$branch" != "main" ]; then
+  echo "releases are cut from main (currently on $branch)" >&2
   exit 1
 fi
 
@@ -59,26 +59,25 @@ readme = re.sub(r'^\*\*Version:\*\* .*$', f'**Version:** {version}',
 open("README.md", "w", encoding="utf-8").write(readme)
 PY
 
-cp plugin/plugin.py dist/anycubic_cloud_any.py
-cp plugin/plugin.py dist/anycubic_linux_x86_64.py
-shasum -a 256 dist/anycubic_cloud_any.py > dist/anycubic_cloud_any.py.sha256
-shasum -a 256 dist/anycubic_linux_x86_64.py > dist/anycubic_linux_x86_64.py.sha256
+cp plugin/plugin.py dist/kobradeck_cloud_any.py
+shasum -a 256 dist/kobradeck_cloud_any.py > dist/kobradeck_cloud_any.py.sha256
 
 python3 -m py_compile plugin/plugin.py
 (cd plugin && PYTHONPATH=tests python3 tests/smoke_test.py >/dev/null)
-(cd plugin && ANYCUBIC_PLUGIN_PATH=../dist/anycubic_cloud_any.py \
+(cd plugin && PYTHONPATH=tests python3 tests/ace_test.py >/dev/null)
+(cd plugin && ANYCUBIC_PLUGIN_PATH=../dist/kobradeck_cloud_any.py \
   PYTHONPATH=tests python3 tests/smoke_test.py >/dev/null)
 
 git add plugin/plugin.py plugin/tests dist README.md .github scripts
 git commit -m "release: v$version"
-git push origin master
+git push origin main
 
 gh release create "v$version" \
-  --target master \
+  --target main \
   --title "v$version" \
   --notes "$notes" \
-  dist/anycubic_cloud_any.py \
-  dist/anycubic_cloud_any.py.sha256
+  dist/kobradeck_cloud_any.py \
+  dist/kobradeck_cloud_any.py.sha256
 
 echo "Released v$version. Watch the publish:"
 echo "  gh run list --repo $(gh repo view --json nameWithOwner --jq .nameWithOwner) --workflow publish-orcacloud.yml --limit 1"
