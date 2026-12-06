@@ -1,0 +1,64 @@
+<!DOCTYPE html>
+<html><head><meta charset="utf-8">
+<style>
+  html,body{margin:0;padding:0;background:transparent}
+  body{width:640px;height:640px}
+</style></head>
+<body>
+<svg width="640" height="640" viewBox="0 0 640 640" xmlns="http://www.w3.org/2000/svg">
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#13232A"/>
+      <stop offset="1" stop-color="#0A1216"/>
+    </linearGradient>
+    <radialGradient id="glow" cx="0.5" cy="0.38" r="0.6">
+      <stop offset="0" stop-color="#1FC6B6" stop-opacity="0.38"/>
+      <stop offset="1" stop-color="#1FC6B6" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="teal" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#3FE0D0"/>
+      <stop offset="1" stop-color="#12A596"/>
+    </linearGradient>
+    <linearGradient id="cloud" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#CFE9EC"/>
+    </linearGradient>
+  </defs>
+  <rect x="16" y="16" width="608" height="608" rx="138" fill="url(#bg)"/>
+  <rect x="16" y="16" width="608" height="608" rx="138" fill="url(#glow)"/>
+  <rect x="17.5" y="17.5" width="605" height="605" rx="136.5" fill="none" stroke="#1FC6B6" stroke-opacity="0.35" stroke-width="3"/>
+
+  <!-- cloud -->
+  <path d="M224 214c-30 0-52-21-52-48 0-25 19-45 44-48 9-31 37-52 70-52 33 0 61 21 71 51 3 0 6-1 9-1 32 0 57 24 57 54s-25 44-57 44z"
+        fill="url(#cloud)"/>
+  <!-- signal dots inside the cloud -->
+  <circle cx="254" cy="168" r="9" fill="#12A596"/>
+  <circle cx="298" cy="168" r="9" fill="#12A596" opacity="0.75"/>
+  <circle cx="342" cy="168" r="9" fill="#12A596" opacity="0.5"/>
+
+  <!-- link from cloud to printer -->
+  <path d="M320 216 L320 262" stroke="url(#teal)" stroke-width="10" stroke-linecap="round" stroke-dasharray="2 18"/>
+
+  <!-- printer frame -->
+  <rect x="150" y="262" width="340" height="258" rx="34" fill="#0E1A1F" stroke="url(#teal)" stroke-width="14"/>
+  <!-- gantry -->
+  <rect x="184" y="314" width="272" height="16" rx="8" fill="url(#teal)"/>
+  <!-- toolhead -->
+  <rect x="290" y="300" width="60" height="46" rx="10" fill="#E9EFF1"/>
+  <path d="M310 346 L330 346 L320 362 Z" fill="#E9EFF1"/>
+  <!-- printed part, layered in ACE colours -->
+  <rect x="258" y="420" width="124" height="18" rx="4" fill="#FF5C21"/>
+  <rect x="266" y="400" width="108" height="18" rx="4" fill="#F4C43B"/>
+  <rect x="276" y="380" width="88" height="18" rx="4" fill="#1FC6B6"/>
+  <!-- bed -->
+  <rect x="198" y="440" width="244" height="14" rx="7" fill="#9BAAB2"/>
+
+  <!-- ACE slots -->
+  <g transform="translate(206 478)">
+    <rect x="0"   y="0" width="46" height="22" rx="11" fill="#FF5C21"/>
+    <rect x="62"  y="0" width="46" height="22" rx="11" fill="#F4C43B"/>
+    <rect x="124" y="0" width="46" height="22" rx="11" fill="#1FC6B6"/>
+    <rect x="186" y="0" width="46" height="22" rx="11" fill="#E9EFF1"/>
+  </g>
+</svg>
+</body></html>

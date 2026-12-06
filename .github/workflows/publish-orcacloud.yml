@@ -87,7 +87,7 @@ jobs:
             status="$(curl -sS -o response.json -w '%{http_code}' \
               -H "Authorization: Bearer $oidc_token" \
               "${args[@]}" \
-              https://api.orcaslicer.com/api/v1/plugin-publish/releases)"
+              https://api.orcaslicer.com/api/v1/plugin-publish/plugins/596e384f-7e35-4670-a5f8-ebd9efd5a687/releases)"
             if [ "$status" -lt 500 ] || [ "$attempt" -eq 3 ]; then
               break
             fi

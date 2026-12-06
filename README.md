@@ -1,5 +1,7 @@
 # KobraDeck Cloud — impressoras Anycubic dentro do OrcaSlicer (beta)
 
+![KobraDeck Cloud](assets/banner-1280.png)
+
 **Version:** 0.15.1
 
 Plugin **não oficial** para o OrcaSlicer que conecta as impressoras **Anycubic** (testado na **Kobra X**)
@@ -32,7 +34,7 @@ plugin *Anycubic Cloud* da Quantum Coders (MIT).
 
 ## Instalar
 
-1. No Orca: **Arquivo › Plugins**. Procure **KobraDeck Cloud** no Plugin Hub, clique em **Assinar** e marque **Ativar**.
+1. No Orca: **Arquivo › Plugins**. Procure **KobraDeck Cloud** no Plugin Hub ([página na Orca Cloud](https://cloud.orcaslicer.com/app/plugins/plugin-hub/596e384f-7e35-4670-a5f8-ebd9efd5a687)), clique em **Assinar** e marque **Ativar**.
    (Ou baixe `kobradeck_cloud_any.py` nas *Releases* e use **Instalar plugin local**.)
 2. Aceite as permissões. Se a aba **KobraDeck** não aparecer, reinicie o Orca.
 3. Se o plugin "Anycubic Cloud" original estiver ativo, **desative** (os dois usam a porta 5766).
