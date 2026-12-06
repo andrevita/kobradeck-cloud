@@ -15,3 +15,7 @@ plugin/library.json
 plugin/queue.json
 plugin/costs.json
 plugin/*.tmp
+plugin/pending.json
+plugin/pending.json.*
+plugin/live.json
+plugin/.conexao.lock

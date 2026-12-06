@@ -8,7 +8,7 @@
 # name = "KobraDeck Cloud"
 # description = "Painel das impressoras Anycubic pela nuvem dentro do OrcaSlicer: status ao vivo, câmera, impressão direta com mapa de cores do ACE, banco de impressões, fila e calculadora de custos (beta, não oficial)."
 # author = "Maker Vita (KobraDeck Cloud), baseado no Anycubic Cloud de Quantum Coders"
-# version = "0.15.0"
+# version = "0.15.1"
 # ///
 """
 Anycubic Cloud plugin for OrcaSlicer.
@@ -156,7 +156,7 @@ xwIDAQAB
 -----END PUBLIC KEY-----
 """
 
-PLUGIN_VERSION = "0.15.0"
+PLUGIN_VERSION = "0.15.1"
 
 # Local OctoPrint-compatible bridge. OrcaSlicer's Physical Printer "Octo/Klipper"
 # host type uploads to this loopback server, which forwards the file to Anycubic
@@ -1940,6 +1940,8 @@ class PluginState:
         self.upload = None
         self.pending = None          # uploaded print waiting for the ACE mapping
         self.last_slice = None       # numbers of the latest Orca slice (cost card)
+        self.live_follower = False   # another window owns the live connection
+        self.live_note = ""
         self._state_mtime = 0
         self._load()
 
@@ -2328,6 +2330,107 @@ def _skip_wildcard_bind(client):
     client._create_socket_connection = create_connection
 
 
+# ---- one live connection per account on this computer (Maker Vita) ----------
+#
+# The broker accepts a single session per token (client id = pcf_md5(token);
+# any other id is refused), so two OrcaSlicer windows -- or Anycubic Slicer
+# Next -- kick each other off every second or two. Only the window that holds
+# LEADER_LOCK_PATH connects; it mirrors what it receives into LIVE_PATH and the
+# other windows show that instead of opening a second session.
+
+LEADER_LOCK_PATH = os.path.join(PLUGIN_DIR, ".conexao.lock")
+LIVE_PATH = os.path.join(PLUGIN_DIR, "live.json")
+LIVE_FRESH_SECONDS = 8.0
+FLAP_WINDOW = 5.0        # a disconnect this soon after connecting counts as a kick
+FLAP_LIMIT = 3
+_leader_fd = None
+_leader_lock = threading.Lock()
+_live_written = 0.0
+
+
+def is_leader():
+    """True when this window owns the account's live connection."""
+    global _leader_fd
+    with _leader_lock:
+        if _leader_fd is not None:
+            return True
+        try:
+            fd = os.open(LEADER_LOCK_PATH, os.O_RDWR | os.O_CREAT, 0o600)
+        except OSError:
+            return True          # cannot coordinate: behave like before
+        try:
+            try:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except ImportError:  # Windows
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+        except (OSError, IOError):
+            os.close(fd)
+            return False
+        except Exception:
+            os.close(fd)
+            return True
+        _leader_fd = fd
+        return True
+
+
+def _write_live(force=False):
+    """Leader: mirror the live MQTT state for the other windows (≤ 1/s)."""
+    global _live_written
+    now = _now()
+    if not force and now - _live_written < 1.0:
+        return
+    _live_written = now
+    with STATE.lock:
+        data = {
+            "printer_id": (STATE.printer or {}).get("id"),
+            "printer_name": (STATE.printer or {}).get("name"),
+            "connected": STATE.mqtt_connected,
+            "error": STATE.mqtt_error,
+            "last_message_ts": STATE.last_message_ts,
+            "status_payload": STATE.status_payload,
+            "print_payload": STATE.print_payload,
+            "written": now,
+        }
+    try:
+        tmp = LIVE_PATH + ".%d.tmp" % os.getpid()
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh)
+        os.replace(tmp, LIVE_PATH)
+    except Exception:
+        pass
+
+
+def _read_live_into_state():
+    """Follower: copy the leader's live state when it is about our printer."""
+    try:
+        with open(LIVE_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        data = None
+    with STATE.lock:
+        mine = (STATE.printer or {}).get("id")
+        fresh = isinstance(data, dict) and _now() - float(data.get("written") or 0) <= LIVE_FRESH_SECONDS
+        if fresh and _as_int(data.get("printer_id")) == _as_int(mine):
+            STATE.status_payload = data.get("status_payload")
+            STATE.print_payload = data.get("print_payload")
+            STATE.last_message_ts = float(data.get("last_message_ts") or 0.0)
+            STATE.mqtt_connected = bool(data.get("connected"))
+            STATE.mqtt_error = data.get("error") or ""
+            STATE.live_note = "Dados ao vivo pela outra janela do Orca."
+        elif fresh:
+            STATE.mqtt_connected = False
+            STATE.mqtt_error = ""
+            STATE.live_note = ("A outra janela do Orca está acompanhando a %s ao vivo; aqui a "
+                               "%s é atualizada pela nuvem a cada 2 min." % (
+                                   data.get("printer_name") or "outra impressora",
+                                   (STATE.printer or {}).get("name") or "impressora"))
+        else:
+            STATE.mqtt_connected = False
+            STATE.live_note = "Aguardando a outra janela do Orca…"
+
+
 class MqttService:
     def __init__(self):
         self.lock = threading.Lock()
@@ -2427,6 +2530,22 @@ class MqttService:
         return True, "Monitoring stopped."
 
     def _run(self):
+        # Another window owns the live connection: mirror it until it closes.
+        tries = 0
+        while self.running and not is_leader():
+            with STATE.lock:
+                STATE.monitoring = True
+                STATE.live_follower = True
+            _read_live_into_state()
+            time.sleep(1.0)
+            tries += 1
+        with STATE.lock:
+            STATE.live_follower = False
+            STATE.live_note = ""
+        if not self.running:
+            return
+        self._connected_at = 0.0
+        self._quick_drops = []
         try:
             with STATE.lock:
                 token = STATE.workbench_token
@@ -2521,10 +2640,13 @@ class MqttService:
         except Exception:
             code = 0
         if code == 0:
+            self._connected_at = _now()
             with STATE.lock:
                 STATE.mqtt_connected = True
-                STATE.mqtt_error = ""
+                if not self._flapping():
+                    STATE.mqtt_error = ""
                 printer = dict(STATE.printer or {})
+            _write_live(force=True)
             topic = self._topic(printer)
             if topic:
                 client.subscribe(topic, qos=1)
@@ -2537,10 +2659,26 @@ class MqttService:
             code = int(reason_code) if not isinstance(reason_code, int) else reason_code
         except Exception:
             code = 0
+        now = _now()
+        connected_at = getattr(self, "_connected_at", 0.0)
+        drops = getattr(self, "_quick_drops", [])
+        if connected_at and now - connected_at < FLAP_WINDOW:
+            drops.append(now)
+        drops[:] = [t for t in drops if now - t < 60.0]
+        self._quick_drops = drops
         with STATE.lock:
             STATE.mqtt_connected = False
-            if code != 0 and self.running:
-                STATE.mqtt_error = "MQTT disconnected (rc=%s), reconnecting..." % code
+            if self._flapping():
+                STATE.mqtt_error = (
+                    "A conexão ao vivo está sendo derrubada por outro programa com a mesma conta "
+                    "Anycubic. Feche o Anycubic Slicer Next (o login do plugin continua valendo) "
+                    "ou outro Orca que não use este plugin.")
+            elif code != 0 and self.running:
+                STATE.mqtt_error = "Conexão caiu (rc=%s), reconectando…" % code
+        _write_live(force=True)
+
+    def _flapping(self):
+        return len(getattr(self, "_quick_drops", []) or []) >= FLAP_LIMIT
 
     def _on_message(self, client, userdata, msg):
         try:
@@ -2552,7 +2690,8 @@ class MqttService:
             topic = msg.topic or ""
             with STATE.lock:
                 STATE.last_message_ts = _now()
-                STATE.mqtt_error = ""
+                if not self._flapping():
+                    STATE.mqtt_error = ""
                 STATE.recent_messages.append({
                     "topic": topic,
                     "bytes": len(msg.payload or b""),
@@ -2566,6 +2705,7 @@ class MqttService:
                 elif "video/report" in topic:
                     STATE.video_payload = payload
                     STATE.video_ts = _now()
+            _write_live()
         except Exception:
             pass
 
@@ -3827,8 +3967,7 @@ def create_pending(file_id, name, filaments, printer_id=None, saved_mapping=None
         "seconds": seconds,
         "created": _now(),
     }
-    with STATE.lock:
-        STATE.pending = pending
+    _pending_write(pending)
     return pending
 
 
@@ -3842,15 +3981,46 @@ def queue_pending_print(file_id, name, data):
                           seconds=item.get("seconds") if item else None)
 
 
-def pending_snapshot():
+PENDING_PATH = os.path.join(PLUGIN_DIR, "pending.json")
+
+
+def _pending_write(pending):
+    """Share the held print with every OrcaSlicer window (atomic write)."""
     with STATE.lock:
-        pending = dict(STATE.pending) if isinstance(STATE.pending, dict) else None
+        STATE.pending = pending
+    tmp = PENDING_PATH + ".%d.tmp" % os.getpid()
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(pending, fh)
+        os.replace(tmp, PENDING_PATH)
+    except Exception:
+        try:
+            os.remove(tmp)
+        except Exception:
+            pass
+
+
+def _pending_read():
+    try:
+        with open(PENDING_PATH, "r", encoding="utf-8") as fh:
+            pending = json.load(fh)
+    except Exception:
+        pending = None
+    if not isinstance(pending, dict):
+        pending = None
+    with STATE.lock:
+        STATE.pending = pending
+    return dict(pending) if pending else None
+
+
+def pending_snapshot():
+    pending = _pending_read()
+    with STATE.lock:
         selected = dict(STATE.printer or {})
     if pending is None:
         return None
     if _now() - pending.get("created", 0) > PENDING_MAX_AGE:
-        with STATE.lock:
-            STATE.pending = None
+        cancel_pending()
         return None
     if _as_int(pending.get("printer_id")) == _as_int(selected.get("id")):
         live = ace_slots(selected)
@@ -3864,17 +4034,54 @@ def pending_snapshot():
 
 def cancel_pending():
     with STATE.lock:
-        had = STATE.pending is not None
         STATE.pending = None
-    return had
+    try:
+        os.remove(PENDING_PATH)
+        return True
+    except FileNotFoundError:
+        return False
+    except Exception:
+        return False
+
+
+def _claim_pending(pending_id):
+    """Take the held print for this window, so a second click elsewhere can't
+    start it twice. Returns ``(pending, claim_path)`` or ``(None, reason)``."""
+    claim = PENDING_PATH + ".claim-%d-%s" % (os.getpid(), uuid.uuid4().hex[:6])
+    try:
+        os.rename(PENDING_PATH, claim)
+    except FileNotFoundError:
+        return None, "Esse envio já foi confirmado ou cancelado (talvez na outra janela do Orca)."
+    except Exception as exc:
+        return None, "Não consegui reservar o envio: %s" % exc
+    try:
+        with open(claim, "r", encoding="utf-8") as fh:
+            pending = json.load(fh)
+    except Exception:
+        pending = None
+    if not isinstance(pending, dict) or pending.get("id") != pending_id:
+        _release_claim(claim)
+        return None, "Esse envio mudou; confira o cartão de cores de novo."
+    return pending, claim
+
+
+def _release_claim(claim):
+    """Put a claimed print back (start failed), unless a newer one exists."""
+    try:
+        if os.path.exists(PENDING_PATH):
+            os.remove(claim)
+        else:
+            os.rename(claim, PENDING_PATH)
+    except Exception:
+        pass
 
 
 def confirm_pending(pending_id, mapping):
     """Start the held print with the user's mapping. Returns ``(ok, message)``."""
-    with STATE.lock:
-        pending = dict(STATE.pending) if isinstance(STATE.pending, dict) else None
-    if pending is None or pending.get("id") != pending_id:
-        return False, "Esse envio não está mais pendente."
+    pending, claim = _claim_pending(pending_id)
+    if pending is None:
+        _pending_read()
+        return False, claim
     filaments = pending.get("filaments") or []
     clean = []
     for i in range(len(filaments)):
@@ -3884,11 +4091,19 @@ def confirm_pending(pending_id, mapping):
             clean.append(EXTERNAL_SLOT)
     slots, printer = _slots_for_printer(pending.get("printer_id"))
     ams_info = build_ams_info(filaments, clean, slots) if filaments else None
-    ok, message = start_print_on(pending.get("printer_id"), pending["file_id"], ams_info=ams_info)
+    try:
+        ok, message = start_print_on(pending.get("printer_id"), pending["file_id"], ams_info=ams_info)
+    except Exception as exc:
+        ok, message = False, "Não foi possível iniciar: %s" % exc
+    if not ok:
+        _release_claim(claim)
+        _pending_read()
     if ok:
-        with STATE.lock:
-            if isinstance(STATE.pending, dict) and STATE.pending.get("id") == pending_id:
-                STATE.pending = None
+        try:
+            os.remove(claim)
+        except Exception:
+            pass
+        _pending_read()
         if filaments:
             library_remember_mapping(pending.get("item_id"), pending["file_id"], clean)
         library_mark_printed(pending.get("item_id"), pending["file_id"])
@@ -3989,23 +4204,43 @@ def _write_json(path, value):
             pass
 
 
+_file_mtimes = {}
+
+
+def _mtime(path):
+    try:
+        return os.stat(path).st_mtime_ns
+    except OSError:
+        return 0
+
+
 def _lib_load():
-    global _library, _queue
+    """Load the library and queue, re-reading them when another OrcaSlicer
+    window has written a newer copy."""
+    global _library, _queue, _library_version
     with _lib_lock:
-        if _library is None:
+        stamp = _mtime(LIBRARY_PATH)
+        if _library is None or stamp != _file_mtimes.get(LIBRARY_PATH):
+            if _library is not None:
+                _library_version += 1
             _library = _read_json(LIBRARY_PATH, [])
-        if _queue is None:
+            _file_mtimes[LIBRARY_PATH] = stamp
+        stamp = _mtime(QUEUE_PATH)
+        if _queue is None or stamp != _file_mtimes.get(QUEUE_PATH):
             _queue = _read_json(QUEUE_PATH, [])
+            _file_mtimes[QUEUE_PATH] = stamp
 
 
 def _lib_changed():
     global _library_version
     _library_version += 1
     _write_json(LIBRARY_PATH, _library)
+    _file_mtimes[LIBRARY_PATH] = _mtime(LIBRARY_PATH)
 
 
 def _queue_changed():
     _write_json(QUEUE_PATH, _queue)
+    _file_mtimes[QUEUE_PATH] = _mtime(QUEUE_PATH)
 
 
 def _clean_name(name):
@@ -4159,7 +4394,9 @@ _costs = None
 def cost_settings():
     global _costs
     with _lib_lock:
-        if _costs is None:
+        stamp = _mtime(COSTS_PATH)
+        if _costs is None or stamp != _file_mtimes.get(COSTS_PATH):
+            _file_mtimes[COSTS_PATH] = stamp
             saved = _read_json(COSTS_PATH, {})
             _costs = dict(COST_DEFAULTS)
             for key, value in saved.items():
@@ -4188,6 +4425,7 @@ def cost_update(values):
     with _lib_lock:
         _costs = current
         _write_json(COSTS_PATH, current)
+        _file_mtimes[COSTS_PATH] = _mtime(COSTS_PATH)
     return dict(current)
 
 
@@ -4344,6 +4582,11 @@ def record_slice(path, model_name=""):
     with STATE.lock:
         STATE.last_slice = entry
     return entry
+
+
+def _live_status():
+    with STATE.lock:
+        return {"follower": bool(STATE.live_follower), "note": STATE.live_note or ""}
 
 
 def _last_slice_status():
@@ -5390,6 +5633,7 @@ def build_status():
         "queue": queue_items(),
         "library_version": library_version(),
         "costs": cost_settings(),
+        "live": _live_status(),
         "last_slice": _last_slice_status(),
         "bridge": bridge_status(),
         "notice": notice,
@@ -7864,7 +8108,19 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       : "Ainda sem dados MQTT.";
 
     var autoNote = $("autoNote");
-    autoNote.style.display = (printer.name && !d.monitoring) ? "block" : "none";
+    var live = d.live || {};
+    if (live.note) {
+      autoNote.textContent = live.note;
+      autoNote.style.display = "block";
+    } else {
+      autoNote.textContent = "O monitoramento começa sozinho com a impressora selecionada.";
+      autoNote.style.display = (printer.name && !d.monitoring) ? "block" : "none";
+    }
+    if (live.follower) {
+      $("bridgeBadge").textContent = "Pela outra janela";
+      $("bridgeBadge").className = "badge ok";
+      $("bridgeError").style.display = "none";
+    }
   }
   B.onMessage(render);
   $("btnSelect").onclick = refreshPrinters;

@@ -22,6 +22,9 @@ m.STATE_PATH = os.path.join(TMP, "state.json")
 m.LIBRARY_PATH = os.path.join(TMP, "library.json")
 m.QUEUE_PATH = os.path.join(TMP, "queue.json")
 m.COSTS_PATH = os.path.join(TMP, "costs.json")
+m.PENDING_PATH = os.path.join(TMP, "pending.json")
+m.LIVE_PATH = os.path.join(TMP, "live.json")
+m.LEADER_LOCK_PATH = os.path.join(TMP, ".conexao.lock")
 
 X1 = {"id": 1, "name": "X-1", "multi_color_box": [{"slots": [
     {"index": 0, "type": "PLA", "color": [33, 39, 33], "consumables_percent": 100},
@@ -239,6 +242,72 @@ def main():
     finally:
         m.webcam_active, m.webcam_stop, m.select_printer_by_id, m.start_monitoring_for_selection = saved
     print("camera stops on printer switch: OK")
+    # ---- two OrcaSlicer windows ------------------------------------------------
+    import subprocess, json as _json
+    m.get_printers = lambda: [dict(X1, device_status=1)]
+    m.get_projects = lambda limit=20: []
+    starts = []
+    m.start_print_on = lambda pid, fid, ams_info=None: starts.append(fid) or (True, "ok")
+    with m.STATE.lock:
+        m.STATE.printer = dict(X1)
+    pend = m.create_pending(501, "duas_janelas.gcode", m.gcode_filaments(SINGLE_PETG), printer_id=1)
+    with m.STATE.lock:
+        m.STATE.pending = None            # "the other window" never saw it in memory
+    assert m.pending_snapshot()["id"] == pend["id"], "pending must be shared through the file"
+    ok, msg = m.confirm_pending(pend["id"], [3])
+    assert ok and starts == [501], (ok, msg, starts)
+    ok, msg = m.confirm_pending(pend["id"], [3])
+    assert not ok and "outra janela" in msg and starts == [501], msg
+    assert m.pending_snapshot() is None
+    pend = m.create_pending(502, "falha.gcode", [], printer_id=1)
+    m.start_print_on = lambda pid, fid, ams_info=None: (False, "offline")
+    ok, msg = m.confirm_pending(pend["id"], [])
+    assert not ok and m.pending_snapshot()["id"] == pend["id"], "a failed start keeps the print held"
+    m.cancel_pending()
+    print("pending shared between windows (single start): OK")
+
+    with open(m.LIBRARY_PATH, "w", encoding="utf-8") as fh:
+        _json.dump([{"id": "ext1", "name": "da outra janela", "file_id": 9, "filaments": []}], fh)
+    os.utime(m.LIBRARY_PATH, None)
+    assert any(it["id"] == "ext1" for it in m.library_items()), m.library_items()
+    with open(m.COSTS_PATH, "w", encoding="utf-8") as fh:
+        _json.dump({"markup": 4.5}, fh)
+    os.utime(m.COSTS_PATH, (os.stat(m.COSTS_PATH).st_atime, os.stat(m.COSTS_PATH).st_mtime + 2))
+    assert m.cost_settings()["markup"] == 4.5, m.cost_settings()
+    print("library/costs follow the other window: OK")
+
+    assert m.is_leader() is True
+    child = subprocess.run([sys.executable, "-c",
+        "import fcntl,os,sys; fd=os.open(sys.argv[1], os.O_RDWR|os.O_CREAT)\n"
+        "try:\n fcntl.flock(fd, fcntl.LOCK_EX|fcntl.LOCK_NB); print('got')\n"
+        "except OSError:\n print('busy')", m.LEADER_LOCK_PATH], capture_output=True, text=True)
+    assert child.stdout.strip() == "busy", child.stdout + child.stderr
+    print("one live connection per computer (lock): OK")
+
+    svc = m.MqttService()
+    svc.running = True
+    svc._quick_drops = []
+    for _ in range(3):
+        svc._connected_at = m._now()
+        svc._on_disconnect(None, None, None, 7)
+    assert "Slicer Next" in m.STATE.mqtt_error, m.STATE.mqtt_error
+    with m.STATE.lock:
+        m.STATE.mqtt_error = ""
+    print("kick detection (Slicer Next open): OK")
+
+    with open(m.LIVE_PATH, "w", encoding="utf-8") as fh:
+        _json.dump({"printer_id": 1, "printer_name": "X-1", "connected": True, "error": "",
+                    "last_message_ts": m._now(), "status_payload": {"a": 1},
+                    "print_payload": {"filename": "x"}, "written": m._now()}, fh)
+    with m.STATE.lock:
+        m.STATE.printer = dict(X1)
+    m._read_live_into_state()
+    assert m.STATE.print_payload == {"filename": "x"} and m.STATE.mqtt_connected
+    with m.STATE.lock:
+        m.STATE.printer = {"id": 2, "name": "X-2"}
+    m._read_live_into_state()
+    assert not m.STATE.mqtt_connected and "X-1" in m.STATE.live_note
+    print("follower mirrors the leader's live data: OK")
     print("ACE CHECKS PASSED")
 
 

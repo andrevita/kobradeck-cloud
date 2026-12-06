@@ -586,6 +586,8 @@ def main():
         file_id, printer_id, ams_info)
     saved_library_path = module.LIBRARY_PATH
     module.LIBRARY_PATH = os.path.join(tempfile.mkdtemp(), "library.json")
+    saved_pending_path = module.PENDING_PATH
+    module.PENDING_PATH = os.path.join(tempfile.mkdtemp(), "pending.json")
     module.print_preflight = lambda refresh=False: (True, "")
 
     def bridge_request(url, method="GET", data=None, headers=None):
@@ -726,6 +728,7 @@ def main():
         module.start_print = saved_start_print
         module.start_print_on = saved_start_print_on
         module.LIBRARY_PATH = saved_library_path
+        module.PENDING_PATH = saved_pending_path
         module.print_preflight = saved_preflight
     deadline = time.time() + 5.0
     while time.time() < deadline and bridge.status()["running"]:

@@ -1,6 +1,6 @@
 # KobraDeck Cloud — impressoras Anycubic dentro do OrcaSlicer (beta)
 
-**Version:** 0.15.0
+**Version:** 0.15.1
 
 Plugin **não oficial** para o OrcaSlicer que conecta as impressoras **Anycubic** (testado na **Kobra X**)
 pela mesma nuvem que o app da Anycubic usa. Feito pela [Maker Vita](https://makervita.com), em cima do
